@@ -23,6 +23,19 @@
       <p class="muted">Atajo: <kbd>Alt</kbd>+<kbd>E</kbd> cambia entre inglés y español.</p>
     </section>
     <section class="card">
+      <h2>Preparar con anticipación</h2>
+      <p class="muted">Mientras ves un video, la extensión abre las siguientes lecciones en una ventana minimizada
+        (en pausa y sin sonido) para que la app las vaya preparando. La que estás viendo siempre va primero.</p>
+      <label>Al abrir una lección, preparar
+        <select id="lookahead">
+          <option value="next">los siguientes videos</option>
+          <option value="module">el resto del módulo</option>
+          <option value="course">todo el curso</option>
+          <option value="off">nada (solo lo que pida)</option>
+        </select></label>
+      <label id="nWrap">Cuántos videos por delante <input id="lookaheadN" type="number" min="1" max="20"></label>
+    </section>
+    <section class="card">
       <h2>Audio de prueba</h2>
       <p class="muted">Ruido con un pitido cada segundo. Sirve para comprobar que el sonido del video de verdad se reemplaza.</p>
       <div class="row"><button id="sampleListen" type="button">Escuchar aquí</button><span id="sampleStatus" role="status"></span></div>

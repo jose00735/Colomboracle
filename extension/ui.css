@@ -24,3 +24,6 @@ button.secondary { background: transparent; border: 1px solid var(--web-line); }
 button.secondary:hover { background: var(--spider-blue); }
 button:disabled { opacity: .5; cursor: default; }
 input[type=file] { color: #b9c2e0; }
+.ahead { border-top: 1px solid var(--web-line); margin: 10px 0; padding-top: 6px; }
+.ahead .row { gap: 8px; }
+[hidden] { display: none !important; }

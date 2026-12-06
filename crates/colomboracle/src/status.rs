@@ -182,14 +182,37 @@ impl StatusUi {
         // ---- jobs
         let jobs = comp.jobs();
         if !jobs.is_empty() {
+            let (waiting, parked) = comp.queue_counts();
+            let mut cancel: Option<String> = None;
             ui.card().p(16).gap(10).children(|ui| {
-                ui.text("Doblajes").font_semibold();
-                for j in jobs.iter().rev().take(5) {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text("Doblajes").font_semibold();
+                    if waiting > 0 {
+                        ui.badge(format!("{waiting} en cola"));
+                    }
+                    if parked > 0 {
+                        ui.badge(format!("{parked} esperan el motor"));
+                    }
+                    ui.spacer();
+                    if ui.button("Limpiar terminados").ghost().small().clicked() {
+                        comp.clear_finished();
+                    }
+                });
+                const SHOWN: usize = 8;
+                for j in jobs.iter().rev().take(SHOWN) {
                     ui.column().gap(6).children(|ui| {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             ui.text(&j.title).font_medium().truncate();
+                            if j.prefetch {
+                                ui.badge("Anticipado");
+                            }
                             ui.spacer();
                             ui.text(&j.stage).text_sm().muted();
+                            if (j.state == "queued" || j.state == "waiting")
+                                && ui.button("Quitar").icon(IconName::Trash).ghost().small().clicked()
+                            {
+                                cancel = Some(j.id.clone());
+                            }
                         });
                         ui.row().gap(6).children(|ui| {
                             for (i, name) in STEPS.iter().enumerate() {
@@ -212,7 +235,13 @@ impl StatusUi {
                         }
                     });
                 }
+                if jobs.len() > SHOWN {
+                    ui.text(format!("y {} más…", jobs.len() - SHOWN)).text_sm().muted();
+                }
             });
+            if let Some(id) = cancel {
+                comp.cancel(&id);
+            }
         }
 
         // ---- activity log

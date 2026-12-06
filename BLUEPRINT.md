@@ -296,6 +296,16 @@ Models are big (up to 9 GB) and the network can be very lossy, so downloads are 
 - **Test sample** (extension options): 20 s of noise with a beep every second and a chirp every 4 s (`GET /sample.wav`). "Escuchar aquí" previews it; "Modo prueba" makes the video button play it looped in place of the dub, so it's obvious the original sound was replaced.
 - Dev overrides for a second copy: `COLOMBORACLE_PORT`, `COLOMBORACLE_AUDIOS`, `COLOMBORACLE_CONFIG`; `--audios` opens on the Audios screen.
 
+## 8.5 Look-ahead: preparing lessons in advance (v0.4.0)
+
+- **Setting** (extension options): when a lesson opens, prepare the *next N videos* (default **3**), *the rest of the module*, *the whole course*, or nothing. The popup also has one-off buttons: **Este módulo** / **Todo el curso**.
+- **Why a background window:** MyLearn only reveals a lesson's Brightcove video (and its signed caption link) when the lesson page is open; the course API needs MyLearn's own login token, which we don't touch. So the extension opens upcoming lessons one at a time in a **minimized window**, with the player paused and muted (`quiet` mode in page-bridge), reads the video details, closes the window when done. Non-video lessons (Skill Checks, readings) time out after 30 s and are skipped for the browser session. Opening a lesson this way may count as "started" in MyLearn's history.
+- The lesson list comes from the page's playlist (`[id^=playlistComponent-]`, module from `oj-collapsible[id^=module-id-]`); lesson URL = course path + component id.
+- Lessons the app already has (audio or any job, per `GET /videos` → `hasAudio`/`hasJob`) are not opened again.
+- **App queue:** `POST /jobs` with `prefetch: true`. The captions are fetched and cached **immediately** (signed links expire); the heavy steps (translation → voice → MP3) go to a queue saved in `cache/queue.json`, run by a single worker, one job at a time (one GPU), **the video you're watching first** (a queued look-ahead job is promoted when you open it). Until M2 the heavy step parks look-ahead jobs as "Espera el motor (M2)"; they stay in `queue.json` and run once the engines exist.
+- Estado → Doblajes shows queue counts, an "Anticipado" badge, "Quitar" per queued job and "Limpiar terminados".
+- Dev overrides: `COLOMBORACLE_CACHE` (cache/queue folder); caption links on `http://127.0.0.1` are fetched as-is for local tests.
+
 ## 9. Milestones and order of work
 
 | # | Milestone | Done when |

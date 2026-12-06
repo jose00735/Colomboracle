@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "colombo-setup"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "colombo-models",
  "cpui",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "colomboracle"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "axum",
  "colombo-audio",

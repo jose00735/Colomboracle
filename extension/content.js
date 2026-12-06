@@ -16,9 +16,26 @@
     if (dub && ch.duck) dub.video.volume = dub.prevVolume * settings.duck;
   });
 
+  // Is this tab the extension's background window that reads upcoming lessons?
+  const role = chrome.runtime.sendMessage({ type: "role" }).catch(() => ({}));
+  role.then((r) => r && r.collector && window.postMessage({ source: "colomboracle-content", type: "quiet" }, location.origin));
+
   // ---------- bridge ----------
-  window.addEventListener("message", (e) => {
+  window.addEventListener("message", async (e) => {
     if (e.source !== window || !e.data || e.data.source !== BRIDGE) return;
+    const r = await role;
+    if (r && r.collector) {
+      // look-ahead window: only report what this lesson is, no button, no playback
+      if (e.data.type === "media") {
+        window.postMessage({ source: "colomboracle-content", type: "quiet" }, location.origin);
+        ask({ type: "collected", media: e.data.info });
+      }
+      return;
+    }
+    if (e.data.type === "lessons") {
+      ask({ type: "lessons", info: e.data.info });
+      return;
+    }
     if (e.data.type === "media") {
       if (!media || media.mediaId !== e.data.info.mediaId) {
         stopDub();

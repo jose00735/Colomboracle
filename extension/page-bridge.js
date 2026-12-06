@@ -8,6 +8,33 @@
   const TAG = "colomboracle-bridge";
   const seen = new WeakSet();
   let lastSent = "";
+  // In the extension's background window (look-ahead) videos must stay paused and silent.
+  let quiet = false;
+
+  function hush(player) {
+    try {
+      player.muted(true);
+      player.pause();
+    } catch (_) {}
+  }
+
+  // Every lesson in the course playlist, in order, with the URL that opens it.
+  function lessons() {
+    const txt = (e) => (e ? e.textContent.replace(/\s+/g, " ").trim() : "");
+    const parts = location.pathname.split("/").filter(Boolean);
+    const current = parts.pop() || "";
+    const base = location.origin + "/" + parts.join("/") + "/";
+    return {
+      course: document.title.replace(/\s*-\s*Oracle MyLearn\s*$/, "").trim(),
+      current,
+      lessons: [...document.querySelectorAll("[id^='playlistComponent-']")].map((item) => {
+        const id = item.id.replace("playlistComponent-", "");
+        const mod = item.closest("oj-collapsible[id^='module-id-']");
+        const head = mod && (mod.querySelector("[slot='header']") || mod.querySelector(".oj-collapsible-header-wrapper"));
+        return { componentId: id, video: txt(item.querySelector("h3")), module: txt(head), url: base + id };
+      }),
+    };
+  }
 
   // Course / module / video names, read from the MyLearn playlist (see docs/mylearn-discovery.md).
   function names() {
@@ -50,11 +77,14 @@
     if (key === lastSent) return;
     lastSent = key;
     window.postMessage({ source: TAG, type: "media", info }, location.origin);
+    window.postMessage({ source: TAG, type: "lessons", info: lessons() }, location.origin);
   }
 
   function attach(player) {
     if (!player || seen.has(player)) return;
     seen.add(player);
+    if (quiet) hush(player);
+    player.on("play", () => quiet && hush(player));
     player.on("loadedmetadata", () => send(player));
     player.on("loadstart", () => send(player));
     player.on("dispose", () => {
@@ -73,9 +103,14 @@
   // MyLearn is a single-page app that rebuilds the player for each lesson.
   new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true });
   window.addEventListener("message", (e) => {
-    if (e.source === window && e.data && e.data.source === "colomboracle-content" && e.data.type === "hello") {
+    if (e.source !== window || !e.data || e.data.source !== "colomboracle-content") return;
+    if (e.data.type === "hello") {
       lastSent = "";
       scan();
+    } else if (e.data.type === "quiet") {
+      quiet = true;
+      const vjs = window.videojs;
+      if (vjs && vjs.getPlayers) Object.values(vjs.getPlayers()).filter(Boolean).forEach(hush);
     }
   });
   scan();

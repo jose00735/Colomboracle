@@ -1,5 +1,5 @@
 const $ = (id) => document.getElementById(id);
-const DEFAULTS = { port: 47800, token: "", duck: 0.1, autoDub: false, testSample: false };
+const DEFAULTS = { port: 47800, token: "", duck: 0.1, autoDub: false, testSample: false, lookahead: "next", lookaheadN: 3 };
 
 async function load() {
   const s = await chrome.storage.local.get(DEFAULTS);
@@ -9,6 +9,9 @@ async function load() {
   $("duckv").textContent = `${Math.round(s.duck * 100)}%`;
   $("autoDub").checked = s.autoDub;
   $("testSample").checked = s.testSample;
+  $("lookahead").value = s.lookahead;
+  $("lookaheadN").value = s.lookaheadN;
+  $("nWrap").hidden = s.lookahead !== "next";
   $("extid").textContent = chrome.runtime.id;
 }
 
@@ -16,10 +19,12 @@ function save() {
   const port = Math.min(65535, Math.max(1024, parseInt($("port").value, 10) || 47800));
   const duck = (parseInt($("duck").value, 10) || 0) / 100;
   $("duckv").textContent = `${Math.round(duck * 100)}%`;
-  chrome.storage.local.set({ port, token: $("token").value.trim(), duck, autoDub: $("autoDub").checked, testSample: $("testSample").checked });
+  chrome.storage.local.set({ port, token: $("token").value.trim(), duck, autoDub: $("autoDub").checked, testSample: $("testSample").checked,
+    lookahead: $("lookahead").value, lookaheadN: Math.min(20, Math.max(1, parseInt($("lookaheadN").value, 10) || 3)) });
+  $("nWrap").hidden = $("lookahead").value !== "next";
 }
 
-["port", "token", "duck", "autoDub", "testSample"].forEach((id) => $(id).addEventListener("input", save));
+["port", "token", "duck", "autoDub", "testSample", "lookahead", "lookaheadN"].forEach((id) => { $(id).addEventListener("input", save); $(id).addEventListener("change", save); });
 $("test").addEventListener("click", async () => {
   save();
   $("status").textContent = "Probando…";

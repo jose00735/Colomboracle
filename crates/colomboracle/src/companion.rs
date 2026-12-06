@@ -48,8 +48,25 @@ pub struct Job {
     pub progress: f32,
     pub error: Option<String>,
     pub track: Option<String>,
+    /// Prepared in advance (look-ahead) rather than asked for while watching.
+    pub prefetch: bool,
     #[serde(skip)]
     pub steps: [StepState; 5],
+}
+
+/// A job whose transcript is ready and that waits for the heavy steps (translation,
+/// voice, MP3). One runs at a time (one GPU); what you're watching goes first.
+/// Saved in `cache/queue.json` so the queue survives restarts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Queued {
+    pub id: String,
+    pub media_id: String,
+    pub title: String,
+    pub prefetch: bool,
+    /// Not saved: looked at already in this session and waiting for an engine.
+    #[serde(skip)]
+    pub parked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +97,8 @@ pub struct Inner {
     pub videos: Mutex<Vec<SeenVideo>>,
     /// Folder of the model store (for the downloaded ffmpeg).
     pub models_root: Mutex<PathBuf>,
+    pub queue: Mutex<Vec<Queued>>,
+    wake_worker: tokio::sync::Notify,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,17 +112,20 @@ pub struct SeenVideo {
 #[derive(Clone)]
 pub struct Companion(pub Arc<Inner>);
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Caption {
     lang: Option<String>,
     label: Option<String>,
     src: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Media {
     media_id: String,
+    /// Sent by the extension's look-ahead: prepare it, but after what you're watching.
+    #[serde(default)]
+    prefetch: bool,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -153,6 +175,9 @@ struct ByMedia {
 }
 
 pub fn cache_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("COLOMBORACLE_CACHE") {
+        return PathBuf::from(p);
+    }
     directories::ProjectDirs::from("", "", "Colomboracle")
         .map(|d| d.data_local_dir().join("cache"))
         .unwrap_or_else(|| PathBuf::from("cache"))
@@ -164,6 +189,10 @@ fn safe(id: &str) -> String {
 
 fn videos_path() -> PathBuf {
     cache_dir().join("videos.json")
+}
+
+fn queue_path() -> PathBuf {
+    cache_dir().join("queue.json")
 }
 
 impl Companion {
@@ -185,7 +214,123 @@ impl Companion {
             library,
             videos: Mutex::new(videos),
             models_root: Mutex::new(models_root),
+            queue: Mutex::new(Vec::new()),
+            wake_worker: tokio::sync::Notify::new(),
         }))
+        .restore_queue()
+    }
+
+    /// Re-create the jobs that were waiting in the queue when the app closed.
+    fn restore_queue(self) -> Self {
+        let saved: Vec<Queued> = std::fs::read(queue_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut kept = Vec::new();
+        for q in saved {
+            // only if its transcript is still in the cache
+            if !self.0.cache.join(safe(&q.media_id)).join("segments_en.json").is_file() {
+                continue;
+            }
+            self.0.jobs.lock().unwrap().push(Job {
+                id: q.id.clone(),
+                media_id: q.media_id.clone(),
+                title: q.title.clone(),
+                state: "queued".into(),
+                stage: "En cola".into(),
+                progress: 0.25,
+                error: None,
+                track: None,
+                prefetch: q.prefetch,
+                steps: [StepState::Done, StepState::Done, StepState::Pending, StepState::Pending, StepState::Pending],
+            });
+            kept.push(q);
+        }
+        if !kept.is_empty() {
+            self.0.log.info(Source::App, format!("Cola recuperada: {} videos esperando.", kept.len()));
+        }
+        *self.0.queue.lock().unwrap() = kept;
+        self
+    }
+
+    fn save_queue(&self) {
+        let snapshot = serde_json::to_vec_pretty(&*self.0.queue.lock().unwrap()).unwrap_or_default();
+        let _ = std::fs::create_dir_all(cache_dir()).and_then(|()| std::fs::write(queue_path(), snapshot));
+    }
+
+    fn enqueue(&self, id: &str, media_id: &str, title: &str, prefetch: bool) {
+        let mut q = self.0.queue.lock().unwrap();
+        if !q.iter().any(|x| x.id == id) {
+            q.push(Queued { id: id.into(), media_id: media_id.into(), title: title.into(), prefetch, parked: false });
+        }
+        drop(q);
+        self.save_queue();
+        self.0.wake_worker.notify_one();
+    }
+
+    /// (waiting to run, waiting for an engine)
+    pub fn queue_counts(&self) -> (usize, usize) {
+        let q = self.0.queue.lock().unwrap();
+        (q.iter().filter(|x| !x.parked).count(), q.iter().filter(|x| x.parked).count())
+    }
+
+    /// Remove a job (and its queue entry). Used by the Estado screen.
+    pub fn cancel(&self, id: &str) {
+        self.0.queue.lock().unwrap().retain(|q| q.id != id);
+        self.save_queue();
+        let mut jobs = self.0.jobs.lock().unwrap();
+        if let Some(j) = jobs.iter().find(|j| j.id == id) {
+            self.0.log.info(Source::App, format!("Quitado de la cola: «{}».", j.title));
+        }
+        jobs.retain(|j| j.id != id);
+        drop(jobs);
+        self.0.log.wake();
+    }
+
+    /// Remove finished/stopped jobs from the list (the queue is untouched).
+    pub fn clear_finished(&self) {
+        let q: Vec<String> = self.0.queue.lock().unwrap().iter().map(|q| q.id.clone()).collect();
+        self.0.jobs.lock().unwrap().retain(|j| q.contains(&j.id) || (j.state != "ready" && j.state != "error"));
+        self.0.log.wake();
+    }
+
+    /// The single worker: heavy steps, one job at a time, foreground before look-ahead.
+    async fn worker(self) {
+        loop {
+            let next = {
+                let q = self.0.queue.lock().unwrap();
+                q.iter().find(|x| !x.parked && !x.prefetch).or_else(|| q.iter().find(|x| !x.parked)).cloned()
+            };
+            match next {
+                Some(item) => self.heavy(item).await,
+                None => self.0.wake_worker.notified().await,
+            }
+        }
+    }
+
+    async fn heavy(&self, item: Queued) {
+        let log = &self.0.log;
+        self.update(&item.id, |j| {
+            j.steps[2] = StepState::Running;
+            j.state = "working".into();
+            j.stage = "Traduciendo".into();
+        });
+        // 2. Translation, 3. voice, 4. MP3: the engines aren't wired yet (M2). The job stays
+        // in the saved queue so it runs once they exist.
+        if item.prefetch {
+            log.info(Source::Translation, format!("«{}»: transcripción lista; la traducción espera el motor (M2).", item.title));
+            self.update(&item.id, |j| {
+                j.steps[2] = StepState::Unavailable;
+                j.state = "waiting".into();
+                j.stage = "Espera el motor (M2)".into();
+            });
+        } else {
+            log.warn(
+                Source::Translation,
+                "El motor de traducción (Qwen3 14B / Gemma 3 12B con llama.cpp Vulkan) todavía no está conectado (M2). El doblaje se detiene aquí; la transcripción quedó guardada.",
+            );
+            self.stop(&item.id, 2, "Falta el motor de traducción y voz (M2). La transcripción quedó guardada.");
+        }
+        if let Some(q) = self.0.queue.lock().unwrap().iter_mut().find(|q| q.id == item.id) {
+            q.parked = true;
+        }
     }
 
     pub fn start(&self, rt: &tokio::runtime::Handle, port: u16) {
@@ -196,6 +341,7 @@ impl Companion {
                 Ok(l) => {
                     *me.0.server.lock().unwrap() = ServerStatus::Listening(port);
                     me.0.log.ok(Source::App, format!("Servidor local escuchando en 127.0.0.1:{port}; esperando a la extensión."));
+                    tokio::spawn(me.clone().worker());
                     let app = me.router();
                     if let Err(e) = axum::serve(l, app).await {
                         *me.0.server.lock().unwrap() = ServerStatus::Failed(e.to_string());
@@ -297,7 +443,7 @@ impl Companion {
 
     async fn run(self, id: String, media: Media) {
         let log = &self.0.log;
-        let title = if media.title.is_empty() { media.name.clone() } else { media.title.clone() };
+        let title = media.meta().display_name();
         self.update(&id, |j| {
             j.steps[0] = StepState::Done;
             j.steps[1] = StepState::Running;
@@ -343,23 +489,22 @@ impl Companion {
             Source::Transcription,
             format!("Transcripción lista: {} segmentos, {words} palabras, {mins:.1} min (subtítulos humanos de MyLearn).", cues.len()),
         );
+        // The heavy steps wait their turn in the queue (prefetch may have changed meanwhile).
+        let mut prefetch = media.prefetch;
         self.update(&id, |j| {
             j.steps[1] = StepState::Done;
-            j.steps[2] = StepState::Running;
-            j.stage = "Traduciendo".into();
+            j.state = "queued".into();
+            j.stage = "En cola".into();
             j.progress = 0.25;
+            prefetch = j.prefetch;
         });
-
-        // 2. Translation and 3. voice: engines not wired yet (M2).
-        log.warn(
-            Source::Translation,
-            "El motor de traducción (Qwen3 14B / Gemma 3 12B con llama.cpp Vulkan) todavía no está conectado (M2). El doblaje se detiene aquí; la transcripción quedó guardada.",
-        );
-        self.stop(&id, 2, "Falta el motor de traducción y voz (M2). La transcripción quedó guardada.");
+        self.enqueue(&id, &media.media_id, &title, prefetch);
     }
 
     async fn fetch_text(&self, url: &str) -> Result<String, String> {
-        let url = url.replacen("http://", "https://", 1);
+        // MyLearn sometimes lists caption links as http://; always fetch them over https
+        // (a local test server on 127.0.0.1 is the only exception).
+        let url = if url.starts_with("http://127.0.0.1") { url.to_owned() } else { url.replacen("http://", "https://", 1) };
         let mut last = String::new();
         for attempt in 0..5u32 {
             if attempt > 0 {
@@ -421,6 +566,7 @@ impl Companion {
             progress: 1.0,
             error: None,
             track: Some(format!("/library/{}/audio", urlencode(media_id))),
+            prefetch: false,
             steps: [StepState::Done, StepState::Done, StepState::Done, StepState::Done, StepState::Pending],
         };
         jobs.push(job.clone());
@@ -491,7 +637,11 @@ async fn create_job(State(c): State<Companion>, headers: HeaderMap, Json(media):
     let meta = media.meta();
     c.remember_video(&meta);
     let title = meta.display_name();
-    c.0.log.info(Source::Extension, format!("Mensaje de la extensión: doblar «{title}» ({}).", media.media_id));
+    if media.prefetch {
+        c.0.log.info(Source::Extension, format!("Preparar con anticipación: «{title}»."));
+    } else {
+        c.0.log.info(Source::Extension, format!("Mensaje de la extensión: doblar «{title}» ({}).", media.media_id));
+    }
     // Already have an audio for this video (dubbed before, assigned by hand or imported)?
     if let Ok(Some((entry, _))) = c.0.library.get(&media.media_id) {
         c.0.log.ok(
@@ -502,9 +652,26 @@ async fn create_job(State(c): State<Companion>, headers: HeaderMap, Json(media):
         return Json(job).into_response();
     }
     {
-        let jobs = c.0.jobs.lock().unwrap();
-        if let Some(j) = jobs.iter().rev().find(|j| j.media_id == media.media_id && j.state != "error") {
-            c.0.log.info(Source::App, "Ese video ya tiene un doblaje en curso o listo; reutilizándolo.");
+        let mut jobs = c.0.jobs.lock().unwrap();
+        if let Some(j) = jobs.iter_mut().rev().find(|j| j.media_id == media.media_id && j.state != "error") {
+            // You're watching something that was queued in advance: it goes first now.
+            if !media.prefetch && j.prefetch {
+                j.prefetch = false;
+                let id = j.id.clone();
+                let job = j.clone();
+                drop(jobs);
+                if let Some(q) = c.0.queue.lock().unwrap().iter_mut().find(|q| q.id == id) {
+                    q.prefetch = false;
+                    q.parked = false; // run it again now, as the video you're watching
+                }
+                c.save_queue();
+                c.0.wake_worker.notify_one();
+                c.0.log.info(Source::App, format!("«{title}» estaba en la cola anticipada; pasa al frente."));
+                return Json(job).into_response();
+            }
+            if !media.prefetch {
+                c.0.log.info(Source::App, "Ese video ya tiene un doblaje en curso o listo; reutilizándolo.");
+            }
             return Json(j.clone()).into_response();
         }
     }
@@ -518,6 +685,7 @@ async fn create_job(State(c): State<Companion>, headers: HeaderMap, Json(media):
         progress: 0.0,
         error: None,
         track: None,
+        prefetch: media.prefetch,
         steps: [StepState::Pending; 5],
     };
     c.0.jobs.lock().unwrap().push(job.clone());
@@ -598,6 +766,8 @@ struct VideoRow {
     name: String,
     last_seen: String,
     has_audio: bool,
+    /// A dub is queued, running, waiting for an engine or done.
+    has_job: bool,
     audio_source: Option<&'static str>,
     audio_file: Option<String>,
 }
@@ -607,6 +777,9 @@ async fn videos_list(State(c): State<Companion>, headers: HeaderMap) -> Response
         return r;
     }
     let lib = c.0.library.list().unwrap_or_default();
+    let with_job: Vec<String> =
+        // any job counts (even a stopped one), so the look-ahead doesn't re-open it over and over
+        c.0.jobs.lock().unwrap().iter().map(|j| j.media_id.clone()).collect();
     let rows: Vec<VideoRow> = c
         .0
         .videos
@@ -621,6 +794,7 @@ async fn videos_list(State(c): State<Companion>, headers: HeaderMap) -> Response
                 name: v.meta.display_name(),
                 last_seen: v.last_seen.clone(),
                 has_audio: a.is_some(),
+                has_job: with_job.contains(&v.meta.media_id),
                 audio_source: a.map(|e| e.source.label()),
                 audio_file: a.map(|e| e.file.clone()),
             }
