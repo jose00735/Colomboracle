@@ -1,0 +1,17 @@
+# build output
+target/
+dist/
+
+# binary assets (kept locally, not in git)
+*.wav
+*.mp3
+*.ogg
+*.zip
+*.gguf
+*.bin
+*.exe
+*.msi
+voices/_src/
+
+# secrets
+*.pem

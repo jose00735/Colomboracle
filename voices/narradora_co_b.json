@@ -1,0 +1,16 @@
+{
+  "speaker": "cof_02484",
+  "source": "OpenSLR SLR72 (CC BY-SA 4.0)",
+  "sample_rate": 48000,
+  "long": {
+    "file": "narradora_co_b.wav",
+    "seconds": 20.0,
+    "text": "El Llano en Llamas es un clásico de Juan Rulfo Los niños tienen mucha imaginación El tour solamente incluye transporte, no carga ni alimentos ni hotel"
+  },
+  "short": {
+    "file": "narradora_co_b_short.wav",
+    "seconds": 7.0,
+    "text": "El Llano en Llamas es un clásico de Juan Rulfo"
+  },
+  "usable_declarative_utterances": 75
+}

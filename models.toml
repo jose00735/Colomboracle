@@ -1,0 +1,51 @@
+# Colomboracle model catalog.
+# Each model has one or more files. `sha256` and `size` are checked after download
+# and on import. Extra `mirrors` are tried in order when the main URL keeps failing.
+
+[[model]]
+id = "qwen3-14b-q4km"
+name = "Qwen3 14B Instruct (Q4_K_M)"
+role = "translate"
+license = "Apache-2.0"
+
+  [[model.file]]
+  name = "Qwen3-14B-Q4_K_M.gguf"
+  url = "https://huggingface.co/unsloth/Qwen3-14B-GGUF/resolve/main/Qwen3-14B-Q4_K_M.gguf"
+  size = 9001753984
+  sha256 = "5eaa0870bd81ed3b58a630a271234cfa604e43ffb3a19cd68e54a80dd9d52a66"
+
+[[model]]
+id = "gemma3-12b-q4km"
+name = "Gemma 3 12B IT (Q4_K_M)"
+role = "translate"
+license = "Gemma Terms of Use"
+
+  [[model.file]]
+  name = "gemma-3-12b-it-Q4_K_M.gguf"
+  url = "https://huggingface.co/ggml-org/gemma-3-12b-it-GGUF/resolve/main/gemma-3-12b-it-Q4_K_M.gguf"
+  size = 7300574976
+  sha256 = "7bb69bff3f48a7b642355d64a90e481182a7794707b3133890646b1efa778ff5"
+
+[[model]]
+id = "whisper-large-v3-turbo"
+name = "Whisper large-v3-turbo (ggml)"
+role = "asr"
+license = "MIT"
+
+  [[model.file]]
+  name = "ggml-large-v3-turbo.bin"
+  url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
+  size = 1624555275
+  sha256 = "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"
+
+[[model]]
+id = "whisper-large-v3-turbo-q5"
+name = "Whisper large-v3-turbo (ggml, q5_0)"
+role = "asr"
+license = "MIT"
+
+  [[model.file]]
+  name = "ggml-large-v3-turbo-q5_0.bin"
+  url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
+  size = 574041195
+  sha256 = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"

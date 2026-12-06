@@ -1,0 +1,16 @@
+{
+  "speaker": "cof_01523",
+  "source": "OpenSLR SLR72 (CC BY-SA 4.0)",
+  "sample_rate": 48000,
+  "long": {
+    "file": "narradora_co_a.wav",
+    "seconds": 23.1,
+    "text": "Este nadador sigue entrenando pero todavía tiene problemas para regresar a competir a nivel internacional La obra se va a presentar todos los fines de semana de enero a marzo La obra se va a presentar todos los fines de semana de octubre El caballo está amarrado"
+  },
+  "short": {
+    "file": "narradora_co_a_short.wav",
+    "seconds": 8.0,
+    "text": "Este nadador sigue entrenando pero todavía tiene problemas para regresar a competir a nivel internacional"
+  },
+  "usable_declarative_utterances": 60
+}
