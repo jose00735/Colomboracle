@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>Colomboracle · Opciones</title>
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="ui.css">
+</head>
+<body>
+  <main>
+    <header><span class="dot"></span><h1>Colomboracle</h1></header>
+    <section class="card">
+      <h2>Conexión con la app</h2>
+      <label>Puerto <input id="port" type="number" min="1024" max="65535"></label>
+      <label>Código de emparejamiento <input id="token" type="password" autocomplete="off" placeholder="Cópialo de la app: Ajustes"></label>
+      <div class="row"><button id="test">Probar conexión</button><span id="status" role="status"></span></div>
+    </section>
+    <section class="card">
+      <h2>Reproducción</h2>
+      <label>Volumen del audio original mientras suena el doblaje: <b id="duckv"></b>
+        <input id="duck" type="range" min="0" max="100" step="5"></label>
+      <label class="check"><input id="autoDub" type="checkbox"> Doblar automáticamente al abrir un video</label>
+      <p class="muted">Atajo: <kbd>Alt</kbd>+<kbd>E</kbd> cambia entre inglés y español.</p>
+    </section>
+    <p class="muted">ID de la extensión: <code id="extid"></code></p>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>

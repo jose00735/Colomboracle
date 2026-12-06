@@ -1,0 +1,20 @@
+[package]
+name = "colombo-setup"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Colomboracle installer / uninstaller (per-user, no admin)"
+build = "build.rs"
+
+[[bin]]
+name = "colombo-setup"
+path = "src/main.rs"
+
+[dependencies]
+colombo-models = { path = "../colombo-models" }
+cpui = "0.1.4"
+directories = "6"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+mslnk = "0.1"

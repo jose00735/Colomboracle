@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Colomboracle",
+  "version": "0.1.0",
+  "description": "Dobla al español los videos de Oracle MyLearn con tu app local Colomboracle.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA8ECtPiemRbXajRokDkaIqUZQ/FCgCCOawrWTnP8/iD3ZyJwKIA3PH4BtsN70tsxD1NauCQXpJNbsIBS404S9Ha+pkHXYVKTddkTkR1Mp2euOShUKLn2iooQt30wlhYP4tc5WfUeeAoZ6qUpThTYvEL6MDcd3hCYpBuo9r/eVjsjA3mkUkI4ZOd1TDFZeSki6rg3Mr5G9I3llUHxq7QviC3PVHI0XUv4l5Hlzz11oetvNqW+LWNi/89FL1k4BsGb2XJKQc8bL3Y0c/8uhwgTf1qZ93f65t8VMn2pNOc5KVIc3aIRG8I0B6+EP/9qz383fn/gqbDFKZASlTXeAse6kcwIDAQAB",
+  "minimum_chrome_version": "111",
+  "permissions": ["storage"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://mylearn.oracle.com/*"],
+      "js": ["page-bridge.js"],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://mylearn.oracle.com/*"],
+      "js": ["content.js"],
+      "css": ["theme.css", "content.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "options_page": "options.html",
+  "action": { "default_title": "Colomboracle", "default_popup": "popup.html" }
+}

@@ -1,0 +1,12 @@
+/* Generated from the same palette as the desktop app (crates/colomboracle/src/theme.rs). */
+:root {
+  --spider-red: #D7263D;
+  --spider-red-deep: #9E1B2B;
+  --spider-blue: #1F3A93;
+  --spider-blue-night: #0C1633;
+  --spider-blue-ink: #16224A;
+  --web-line: #2A3A6B;
+  --lens-white: #F5F7FF;
+  --ok: #2EB872;
+  --warn: #F2B134;
+}

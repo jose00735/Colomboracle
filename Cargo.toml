@@ -1,7 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/colombo-models"]
+members = ["crates/colombo-models", "crates/colomboracle", "crates/colombo-setup"]
 
 [workspace.package]
 edition = "2024"
 license = "MIT"
+
+[profile.release]
+lto = "thin"
+strip = true

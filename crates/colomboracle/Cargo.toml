@@ -1,0 +1,22 @@
+[package]
+name = "colomboracle"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Colomboracle desktop app"
+build = "build.rs"
+
+[[bin]]
+name = "Colomboracle"
+path = "src/main.rs"
+
+[dependencies]
+colombo-models = { path = "../colombo-models" }
+cpui = "0.1.4"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+directories = "6"
+time = { version = "0.3", features = ["local-offset", "formatting", "macros"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"

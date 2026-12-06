@@ -1,0 +1,22 @@
+.colombo-dub-btn.vjs-control {
+  width: auto !important;
+  min-width: 3em;
+  padding: 0 .6em !important;
+  font: 600 12px/1 system-ui, sans-serif !important;
+  color: var(--lens-white) !important;
+  cursor: pointer;
+  display: inline-flex !important;
+  align-items: center;
+  gap: .35em;
+}
+.colombo-dub-btn .colombo-pill {
+  background: var(--spider-red);
+  border-radius: 999px;
+  padding: .3em .6em;
+  white-space: nowrap;
+}
+.colombo-dub-btn:hover .colombo-pill { background: var(--spider-red-deep); }
+.colombo-dub-btn[data-state="working"] .colombo-pill { background: var(--spider-blue); }
+.colombo-dub-btn[data-state="ready"] .colombo-pill { background: var(--ok); color: #0C1633; }
+.colombo-dub-btn[data-state="playing-es"] .colombo-pill { background: var(--spider-red); outline: 2px solid var(--lens-white); }
+.colombo-dub-btn[data-state="error"] .colombo-pill { background: var(--warn); color: #0C1633; }
