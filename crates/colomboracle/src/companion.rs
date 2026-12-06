@@ -266,12 +266,24 @@ impl Companion {
         }
         let fresh = ext.last_seen.is_none_or(|t| t.elapsed() > Duration::from_secs(120));
         ext.last_seen = Some(Instant::now());
+        let changed = version.is_some() && ext.version != version;
         if version.is_some() {
             ext.version = version.clone();
         }
         drop(ext);
         if fresh {
             self.0.log.ok(Source::Extension, format!("Extensión conectada (v{}).", version.as_deref().unwrap_or("?")));
+        }
+        // Chrome keeps running the old extension code until it is reloaded.
+        let bundled = crate::extension::bundled_version();
+        if (fresh || changed) && version.as_deref().is_some_and(|v| v != bundled) {
+            self.0.log.warn(
+                Source::Extension,
+                format!(
+                    "La extensión que corre en Chrome es v{} y la de esta app es v{bundled}. En chrome://extensions pulsa ⟳ en Colomboracle y recarga la página de MyLearn.",
+                    version.as_deref().unwrap_or("?")
+                ),
+            );
         }
         Ok(())
     }
@@ -381,6 +393,14 @@ impl Companion {
         let _ = std::fs::create_dir_all(cache_dir()).and_then(|()| std::fs::write(videos_path(), snapshot));
         if !was_known {
             self.0.log.info(Source::Extension, format!("Video abierto: {}", meta.display_name()));
+        }
+        // An audio saved before the names were known gets its proper name and tags now.
+        if !meta.course.trim().is_empty() {
+            match self.0.library.relabel(meta) {
+                Ok(Some(e)) => self.0.log.ok(Source::App, format!("Audio renombrado con el nombre del video: {}", e.file)),
+                Ok(None) => {}
+                Err(e) => self.0.log.warn(Source::App, format!("No se pudo renombrar el audio: {e}")),
+            }
         }
     }
 

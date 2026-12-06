@@ -133,3 +133,20 @@ fn dub_wav_is_transcoded_with_ffmpeg() {
     assert!((e.duration_secs.unwrap() - 3.0).abs() < 0.2, "{:?}", e.duration_secs);
     assert_eq!(Library::media_id_in(&p).as_deref(), Some("bc:9"));
 }
+
+#[test]
+fn relabel_moves_audio_saved_without_names() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = Library::open(d.path()).unwrap();
+    let bare = VideoMeta { media_id: "bc:7".into(), video: "Oracle Agentic AI Foundations".into(), ..Default::default() };
+    let e = lib.add_mp3_bytes(&bare, &fake_mp3(), Source::Manual).unwrap();
+    assert_eq!(e.file, "Sin curso/Oracle Agentic AI Foundations.mp3");
+    let full = meta("bc:7", "Oracle Agentic AI Foundations", "1. Course Overview", "Course Introduction");
+    let e = lib.relabel(&full).unwrap().expect("renamed");
+    assert_eq!(e.file, "Oracle Agentic AI Foundations/Oracle Agentic AI Foundations - 1. Course Overview - Course Introduction.mp3");
+    assert_eq!(e.source, Source::Manual);
+    assert!(!d.path().join("Sin curso").exists(), "old folder cleaned up");
+    assert!(lib.relabel(&full).unwrap().is_none(), "no-op when names match");
+    let (_, p) = lib.get("bc:7").unwrap().unwrap();
+    assert_eq!(Library::media_id_in(&p).as_deref(), Some("bc:7"));
+}

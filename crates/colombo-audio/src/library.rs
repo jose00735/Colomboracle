@@ -271,6 +271,29 @@ impl Library {
         r
     }
 
+    /// If this video's audio was stored under different names (e.g. before the course and
+    /// module were known), rename and re-tag it. Returns the new entry if anything changed.
+    pub fn relabel(&self, meta: &VideoMeta) -> Result<Option<Entry>, Error> {
+        let Some((old, path)) = self.get(&meta.media_id)? else { return Ok(None) };
+        let same = |a: &str, b: &str| a.trim() == b.trim();
+        if same(&old.meta.course, &meta.course) && same(&old.meta.module, &meta.module) && same(&old.meta.video, &meta.video) {
+            return Ok(None);
+        }
+        let tmp = self.tmp_path("mp3");
+        fs::copy(&path, &tmp).map_err(io_err("copying audio"))?;
+        let mut m = meta.clone();
+        if m.page_url.is_empty() {
+            m.page_url = old.meta.page_url.clone();
+        }
+        let r = self.install(&m, &tmp, old.source, old.duration_secs, true);
+        if r.is_err() {
+            let _ = fs::remove_file(&tmp);
+        } else if let Some(dir) = path.parent() {
+            let _ = fs::remove_dir(dir); // the old course folder, only if now empty
+        }
+        r.map(Some)
+    }
+
     pub fn remove(&self, media_id: &str) -> Result<bool, Error> {
         let removed = self.update_index(|idx| idx.entries.remove(media_id))?;
         if let Some(e) = &removed {

@@ -173,11 +173,19 @@
     return URL.createObjectURL(new Blob([bytes], { type }));
   }
 
+  // Something went wrong with the Spanish track: give the video its sound back and say why.
+  function fail(why) {
+    report("error", { detail: why });
+    stopDub();
+    job = { ...(job || {}), state: "error", error: why };
+    render();
+  }
+
   async function loadTrack() {
     if (job.b64) return blobUrl(job.b64, job.type);
     const r = await ask({ type: "audio", path: job.track });
     if (!r || !r.ok) {
-      report("error", { detail: (r && r.error) || "no se pudo cargar la pista en español" });
+      fail((r && r.error) || "No se pudo cargar la pista en español");
       return null;
     }
     return blobUrl(r.b64, r.type);
@@ -236,12 +244,12 @@
         report("synced", { driftMs: drift });
       }
     }, 250));
-    audio.addEventListener("error", () => report("error", { detail: "no se pudo cargar la pista en español" }));
+    audio.addEventListener("error", () => fail("No se pudo reproducir el audio en español"));
     report("started", sample ? { detail: "sample" } : {});
 
     dub = d;
     seek();
-    if (!v.paused) audio.play().catch(() => {});
+    if (!v.paused) audio.play().catch((e) => e && e.name !== "AbortError" && fail(`El navegador no dejó reproducir el audio (${e.name})`));
     render();
   }
 
