@@ -12,11 +12,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, Query, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use colombo_audio::{Library, VideoMeta};
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{Activity, Source};
@@ -72,6 +74,20 @@ pub struct Inner {
     pub server: Mutex<ServerStatus>,
     http: reqwest::Client,
     cache: PathBuf,
+    pub library: Library,
+    /// Videos the extension has reported (most recent last), for naming audios and for
+    /// the "assign an MP3" list in the extension options.
+    pub videos: Mutex<Vec<SeenVideo>>,
+    /// Folder of the model store (for the downloaded ffmpeg).
+    pub models_root: Mutex<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeenVideo {
+    #[serde(flatten)]
+    pub meta: VideoMeta,
+    pub last_seen: String,
 }
 
 #[derive(Clone)]
@@ -96,6 +112,26 @@ struct Media {
     duration: f64,
     #[serde(default)]
     captions: Vec<Caption>,
+    #[serde(default)]
+    course: String,
+    #[serde(default)]
+    module: String,
+    #[serde(default)]
+    video: String,
+    #[serde(default)]
+    page_url: String,
+}
+
+impl Media {
+    fn meta(&self) -> VideoMeta {
+        VideoMeta {
+            media_id: self.media_id.clone(),
+            course: self.course.clone(),
+            module: self.module.clone(),
+            video: if self.video.is_empty() { self.title.clone() } else { self.video.clone() },
+            page_url: self.page_url.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,8 +162,13 @@ fn safe(id: &str) -> String {
     id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect()
 }
 
+fn videos_path() -> PathBuf {
+    cache_dir().join("videos.json")
+}
+
 impl Companion {
-    pub fn new(log: Activity, token: String) -> Self {
+    pub fn new(log: Activity, token: String, library: Library, models_root: PathBuf) -> Self {
+        let videos: Vec<SeenVideo> = std::fs::read(videos_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
@@ -141,6 +182,9 @@ impl Companion {
             server: Mutex::new(ServerStatus::Starting),
             http,
             cache: cache_dir(),
+            library,
+            videos: Mutex::new(videos),
+            models_root: Mutex::new(models_root),
         }))
     }
 
@@ -181,6 +225,13 @@ impl Companion {
             .route("/jobs", post(create_job).get(job_by_media))
             .route("/jobs/{id}", get(job_by_id))
             .route("/events", post(event))
+            .route("/videos", post(video_seen).get(videos_list))
+            .route("/library", get(library_list))
+            .route(
+                "/library/{media_id}/audio",
+                put(upload_audio).get(get_audio).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
+            )
+            .route("/sample.wav", get(sample))
             .with_state(self.clone())
     }
 
@@ -314,6 +365,79 @@ impl Companion {
         Err(last)
     }
 
+    /// Record (or refresh) a video the extension saw, keeping the 200 most recent.
+    pub fn remember_video(&self, meta: &VideoMeta) {
+        if meta.media_id.is_empty() {
+            return;
+        }
+        let mut v = self.0.videos.lock().unwrap();
+        let was_known = v.iter().any(|x| x.meta.media_id == meta.media_id);
+        v.retain(|x| x.meta.media_id != meta.media_id);
+        v.push(SeenVideo { meta: meta.clone(), last_seen: colombo_audio::now_rfc3339() });
+        let excess = v.len().saturating_sub(200);
+        v.drain(..excess);
+        let snapshot = serde_json::to_vec_pretty(&*v).unwrap_or_default();
+        drop(v);
+        let _ = std::fs::create_dir_all(cache_dir()).and_then(|()| std::fs::write(videos_path(), snapshot));
+        if !was_known {
+            self.0.log.info(Source::Extension, format!("Video abierto: {}", meta.display_name()));
+        }
+    }
+
+    fn known_video(&self, media_id: &str) -> Option<VideoMeta> {
+        self.0.videos.lock().unwrap().iter().rev().find(|v| v.meta.media_id == media_id).map(|v| v.meta.clone())
+    }
+
+    /// A finished job pointing at the library audio.
+    fn ready_job(&self, media_id: &str, title: &str) -> Job {
+        let mut jobs = self.0.jobs.lock().unwrap();
+        jobs.retain(|j| j.media_id != media_id);
+        let job = Job {
+            id: format!("job-{}", rand::random::<u32>()),
+            media_id: media_id.into(),
+            title: title.into(),
+            state: "ready".into(),
+            stage: "Listo".into(),
+            progress: 1.0,
+            error: None,
+            track: Some(format!("/library/{}/audio", urlencode(media_id))),
+            steps: [StepState::Done, StepState::Done, StepState::Done, StepState::Done, StepState::Pending],
+        };
+        jobs.push(job.clone());
+        drop(jobs);
+        self.0.log.wake();
+        job
+    }
+
+    /// The end of the dubbing pipeline (M2): WAV → MP3 with ffmpeg, tagged and stored
+    /// as `<Course>/<Course - Module - Video>.mp3`, then the job is ready.
+    #[allow(dead_code)] // called by the M2 pipeline once translation and TTS exist
+    pub fn finish_with_wav(&self, job_id: &str, meta: &VideoMeta, wav: &std::path::Path) -> Result<(), String> {
+        let root = self.0.models_root.lock().unwrap().clone();
+        let Some(ff) = crate::tools::ffmpeg(&root) else {
+            self.0.log.error(Source::Voice, "Todavía no hay ffmpeg (la app lo está descargando); el doblaje no se pudo guardar como MP3.");
+            return Err("ffmpeg no está instalado".into());
+        };
+        self.0.log.info(Source::Voice, "Convirtiendo el doblaje a MP3 con ffmpeg…");
+        match self.0.library.add_with_ffmpeg(&ff, meta, wav, colombo_audio::Source::Dub) {
+            Ok(e) => {
+                self.0.log.ok(Source::Voice, format!("Audio guardado: {}", e.file));
+                self.update(job_id, |j| {
+                    j.steps[3] = StepState::Done;
+                    j.state = "ready".into();
+                    j.stage = "Listo".into();
+                    j.progress = 1.0;
+                    j.track = Some(format!("/library/{}/audio", urlencode(&meta.media_id)));
+                });
+                Ok(())
+            }
+            Err(e) => {
+                self.0.log.error(Source::Voice, format!("ffmpeg falló: {e}"));
+                Err(e.to_string())
+            }
+        }
+    }
+
     fn stop(&self, id: &str, step: usize, msg: &str) {
         self.update(id, |j| {
             j.steps[step] = StepState::Unavailable;
@@ -344,8 +468,19 @@ async fn create_job(State(c): State<Companion>, headers: HeaderMap, Json(media):
     if let Err(r) = c.auth(&headers) {
         return r;
     }
-    let title = if media.title.is_empty() { media.name.clone() } else { media.title.clone() };
+    let meta = media.meta();
+    c.remember_video(&meta);
+    let title = meta.display_name();
     c.0.log.info(Source::Extension, format!("Mensaje de la extensión: doblar «{title}» ({}).", media.media_id));
+    // Already have an audio for this video (dubbed before, assigned by hand or imported)?
+    if let Ok(Some((entry, _))) = c.0.library.get(&media.media_id) {
+        c.0.log.ok(
+            Source::App,
+            format!("«{title}» ya tiene audio ({}): se reutiliza, no se vuelve a doblar.", entry.source.label()),
+        );
+        let job = c.ready_job(&media.media_id, &title);
+        return Json(job).into_response();
+    }
     {
         let jobs = c.0.jobs.lock().unwrap();
         if let Some(j) = jobs.iter().rev().find(|j| j.media_id == media.media_id && j.state != "error") {
@@ -375,6 +510,11 @@ async fn job_by_media(State(c): State<Companion>, headers: HeaderMap, Query(q): 
         return r;
     }
     let j = c.0.jobs.lock().unwrap().iter().rev().find(|j| j.media_id == q.media_id).cloned();
+    // After a restart (or an import) the audio is in the library even with no job.
+    let j = j.or_else(|| match c.0.library.get(&q.media_id) {
+        Ok(Some((e, _))) => Some(c.ready_job(&q.media_id, &e.meta.display_name())),
+        _ => None,
+    });
     Json(j).into_response()
 }
 
@@ -395,6 +535,9 @@ async fn event(State(c): State<Companion>, headers: HeaderMap, Json(e): Json<Pla
     let drift = e.drift_ms.map(|d| format!(" (desfase {d:.0} ms)")).unwrap_or_default();
     let log = &c.0.log;
     match e.state.as_str() {
+        "started" if e.detail.as_deref() == Some("sample") => {
+            log.info(Source::Sync, "Prueba: el audio del video se reemplazó por la muestra de ruido.")
+        }
         "started" => log.info(Source::Sync, format!("Reproducción en español iniciada para {}.", e.media_id)),
         "synced" => {
             log.ok(Source::Sync, format!("Doblaje sincronizado con el video{drift}."));
@@ -408,6 +551,120 @@ async fn event(State(c): State<Companion>, headers: HeaderMap, Json(e): Json<Pla
         other => log.info(Source::Extension, format!("Evento «{other}»{drift}")),
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+async fn video_seen(State(c): State<Companion>, headers: HeaderMap, Json(media): Json<Media>) -> Response {
+    if let Err(r) = c.auth(&headers) {
+        return r;
+    }
+    c.remember_video(&media.meta());
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoRow {
+    #[serde(flatten)]
+    meta: VideoMeta,
+    name: String,
+    last_seen: String,
+    has_audio: bool,
+    audio_source: Option<&'static str>,
+    audio_file: Option<String>,
+}
+
+async fn videos_list(State(c): State<Companion>, headers: HeaderMap) -> Response {
+    if let Err(r) = c.auth(&headers) {
+        return r;
+    }
+    let lib = c.0.library.list().unwrap_or_default();
+    let rows: Vec<VideoRow> = c
+        .0
+        .videos
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(|v| {
+            let a = lib.iter().find(|e| e.meta.media_id == v.meta.media_id);
+            VideoRow {
+                meta: v.meta.clone(),
+                name: v.meta.display_name(),
+                last_seen: v.last_seen.clone(),
+                has_audio: a.is_some(),
+                audio_source: a.map(|e| e.source.label()),
+                audio_file: a.map(|e| e.file.clone()),
+            }
+        })
+        .collect();
+    Json(rows).into_response()
+}
+
+async fn library_list(State(c): State<Companion>, headers: HeaderMap) -> Response {
+    if let Err(r) = c.auth(&headers) {
+        return r;
+    }
+    Json(c.0.library.list().unwrap_or_default()).into_response()
+}
+
+/// The extension options upload an MP3 for a video: it's tagged and named after the video.
+async fn upload_audio(State(c): State<Companion>, headers: HeaderMap, Path(media_id): Path<String>, body: Bytes) -> Response {
+    if let Err(r) = c.auth(&headers) {
+        return r;
+    }
+    let Some(meta) = c.known_video(&media_id) else {
+        return (StatusCode::NOT_FOUND, "Abre ese video en MyLearn primero para saber su nombre.").into_response();
+    };
+    let name = meta.display_name();
+    c.0.log.info(Source::Extension, format!("Mensaje de la extensión: audio manual para «{name}» ({:.1} MB).", body.len() as f64 / 1_048_576.0));
+    let lib = c.0.library.clone();
+    let m2 = meta.clone();
+    let r = tokio::task::spawn_blocking(move || lib.add_mp3_bytes(&m2, &body, colombo_audio::Source::Manual)).await;
+    match r {
+        Ok(Ok(e)) => {
+            c.0.log.ok(Source::App, format!("Audio manual guardado y etiquetado: {}", e.file));
+            c.ready_job(&media_id, &name);
+            Json(e).into_response()
+        }
+        Ok(Err(e)) => {
+            c.0.log.warn(Source::App, format!("No se pudo guardar el audio manual: {e}"));
+            (StatusCode::BAD_REQUEST, e.to_string()).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn get_audio(State(c): State<Companion>, headers: HeaderMap, Path(media_id): Path<String>) -> Response {
+    if let Err(r) = c.auth(&headers) {
+        return r;
+    }
+    let Ok(Some((entry, path))) = c.0.library.get(&media_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            c.0.log.info(Source::Sync, format!("Enviando audio a la extensión: {}", entry.file));
+            ([(header::CONTENT_TYPE, "audio/mpeg")], bytes).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn sample(State(c): State<Companion>, headers: HeaderMap) -> Response {
+    if let Err(r) = c.auth(&headers) {
+        return r;
+    }
+    c.0.log.info(Source::Extension, "La extensión pidió el audio de prueba (ruido y pitidos).");
+    ([(header::CONTENT_TYPE, "audio/wav")], colombo_audio::sample::test_wav(20)).into_response()
 }
 
 #[derive(Debug, Serialize, PartialEq)]

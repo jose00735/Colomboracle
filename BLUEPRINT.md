@@ -285,6 +285,17 @@ Models are big (up to 9 GB) and the network can be very lossy, so downloads are 
 - The extension sends its version (`X-Colomboracle-Ext`) and playback events (`started`, `synced` with drift, `resync`, `stopped`, `error`) so sync shows up in the log.
 - **Icon:** an original Spider-Man-style mask drawn by `tools/make_icon.py` (exe icon via `winresource`, window icon, sidebar logo, extension icons). Personal use only: the mask design is Marvel's, so don't publish it to a store.
 
+## 8.4 Audio library, manual MP3s, test sample (v0.3.0)
+
+- **One audio per video, never dubbed twice.** Finished dubs (WAV) are converted with **ffmpeg** to mono MP3 96 kbps and stored as `%LOCALAPPDATA%\Colomboracle\dataudios\<Course>\<Course - Module - Video>.mp3`, indexed by media id in `library.json` and ID3-tagged with the media id (`COLOMBORACLE_MEDIA_ID`), course, module and page URL. A dub request for a video that already has an audio returns it right away.
+- **Names** come from the MyLearn page: course = page title, module = the playlist section (`oj-collapsible#module-id-*`), video = the active playlist item (`#playlistComponent-<id> h3`). The extension reports every video it sees (`POST /videos`), kept in `cache/videos.json`.
+- **Manual MP3** (extension options): choose a seen video and an MP3. `PUT /library/{mediaId}/audio` validates it is an MP3, tags and names it like a dub (`source: manual`).
+- **Export/import** (app → Audios): zip of everything or one course, stored, with `colomboracle-audios.json` manifest (entries + SHA-256). Import checks hashes, skips identical audios and only replaces differing ones when asked.
+- **ffmpeg** is fetched by the app itself: the pinned gyan.dev 9.1 essentials build (`ffmpeg-9.1` in models.toml, SHA-256 pinned, GitHub mirror) is downloaded with the resumable downloader when ffmpeg isn't on the PC, retried every 10 min if it fails, and `ffmpeg.exe` is unpacked next to it. It is hidden from the Modelos list.
+- **Playback**: the page can't send the pairing code, so the background worker fetches the MP3 and the content script plays it from a `blob:` URL (also avoids Chrome's local-network block for public sites).
+- **Test sample** (extension options): 20 s of noise with a beep every second and a chirp every 4 s (`GET /sample.wav`). "Escuchar aquí" previews it; "Modo prueba" makes the video button play it looped in place of the dub, so it's obvious the original sound was replaced.
+- Dev overrides for a second copy: `COLOMBORACLE_PORT`, `COLOMBORACLE_AUDIOS`, `COLOMBORACLE_CONFIG`; `--audios` opens on the Audios screen.
+
 ## 9. Milestones and order of work
 
 | # | Milestone | Done when |

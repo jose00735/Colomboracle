@@ -49,6 +49,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       }
       case "event":
         return api("/events", { method: "POST", body: JSON.stringify(msg.event) });
+      case "seen":
+        return api("/videos", { method: "POST", body: JSON.stringify(msg.media) });
+      case "audio":
+        // The page can't send the pairing code, so the audio travels through here.
+        return fetchAudio(msg.path);
       case "job-for": {
         const r = await api(`/jobs?mediaId=${encodeURIComponent(msg.mediaId)}`);
         return r.ok ? { ok: true, job: r.body && withTrackUrl(r.body, await cfg()) } : r;
@@ -63,4 +68,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
 function withTrackUrl(job, { port }) {
   if (job && job.track && !job.trackUrl) job.trackUrl = `http://127.0.0.1:${port}${job.track}`;
   return job;
+}
+
+async function fetchAudio(path) {
+  const { port, token } = await cfg();
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+      headers: { Authorization: `Bearer ${token}`, "X-Colomboracle-Ext": chrome.runtime.getManifest().version },
+    });
+    if (!res.ok) return { ok: false, error: `La app respondió ${res.status}` };
+    const buf = new Uint8Array(await res.arrayBuffer());
+    let bin = "";
+    for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+    return { ok: true, type: res.headers.get("Content-Type") || "audio/mpeg", b64: btoa(bin) };
+  } catch (_) {
+    return { ok: false, error: "No encuentro la app Colomboracle. ¿Está abierta?" };
+  }
 }

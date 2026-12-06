@@ -7,11 +7,12 @@
   let job = null; // { id, state, progress, trackUrl, error }
   let pollTimer = null;
   let dub = null; // { audio, video, timers, prevVolume }
-  let settings = { duck: 0.1, autoDub: false };
+  let settings = { duck: 0.1, autoDub: false, testSample: false };
 
-  chrome.storage.local.get({ duck: 0.1, autoDub: false }).then((s) => (settings = s));
+  chrome.storage.local.get({ duck: 0.1, autoDub: false, testSample: false }).then((s) => (settings = s));
   chrome.storage.onChanged.addListener((ch) => {
     for (const [k, v] of Object.entries(ch)) settings[k] = v.newValue;
+    if (ch.testSample) render();
     if (dub && ch.duck) dub.video.volume = dub.prevVolume * settings.duck;
   });
 
@@ -25,6 +26,7 @@
         clearInterval(pollTimer);
       }
       media = e.data.info;
+      ask({ type: "seen", media });
       ensureButton();
       refreshStatus();
       if (settings.autoDub && !job) startDub();
@@ -62,7 +64,11 @@
     if (!btn) return;
     const pill = btn.querySelector(".colombo-pill");
     let state = "idle", text = "Doblar al español", title = "Doblar este video al español (Alt+E)";
-    if (dub) {
+    if (dub && dub.sample) {
+      state = "playing-es"; text = "Prueba ✓"; title = "Sonando el audio de prueba. Clic para volver al original (Alt+E)";
+    } else if (settings.testSample && !dub) {
+      state = "ready"; text = "Probar audio"; title = "Modo prueba: reemplaza el sonido del video con ruido y pitidos (Alt+E)";
+    } else if (dub) {
       state = "playing-es"; text = "ES ✓"; title = "Escuchando en español. Clic para volver al inglés (Alt+E)";
     } else if (job && job.state === "ready") {
       state = "ready"; text = "Escuchar en español"; title = "El doblaje está listo (Alt+E)";
@@ -78,6 +84,7 @@
 
   function onClick() {
     if (dub) return stopDub();
+    if (settings.testSample) return startSample();
     if (job && job.state === "ready") return startPlayback();
     startDub();
   }
@@ -119,6 +126,7 @@
     }
     job = r.job;
     render();
+    if (job.state === "ready") return startPlayback(); // this video already had an audio
     poll();
   }
 
@@ -145,14 +153,50 @@
   }
 
   // ---------- synced playback ----------
-  function startPlayback() {
+  // Test mode (extension options): play the app's noise-and-beeps sample instead of a
+  // dub, looping, so it's obvious the video's own sound has been replaced.
+  async function startSample() {
+    const r = await ask({ type: "audio", path: "/sample.wav" });
+    if (!r || !r.ok) {
+      job = { state: "error", error: (r && r.error) || "No se pudo cargar el audio de prueba" };
+      render();
+      return;
+    }
+    job = { id: "sample", state: "ready", sample: true, b64: r.b64, type: r.type };
+    startPlayback();
+  }
+
+  function blobUrl(b64, type) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return URL.createObjectURL(new Blob([bytes], { type }));
+  }
+
+  async function loadTrack() {
+    if (job.b64) return blobUrl(job.b64, job.type);
+    const r = await ask({ type: "audio", path: job.track });
+    if (!r || !r.ok) {
+      report("error", { detail: (r && r.error) || "no se pudo cargar la pista en español" });
+      return null;
+    }
+    return blobUrl(r.b64, r.type);
+  }
+
+  async function startPlayback() {
     const v = video();
-    if (!v || !job || !job.trackUrl) return;
+    if (!v || !job || !(job.track || job.b64)) return;
     stopDub();
-    const audio = new Audio(job.trackUrl);
+    const src = await loadTrack();
+    if (!src || !job) return;
+    const sample = !!job.sample;
+    const audio = new Audio(src);
     audio.preload = "auto";
+    audio.loop = sample;
     audio.playbackRate = v.playbackRate;
-    const d = { audio, video: v, prevVolume: v.volume, timers: [], handlers: [] };
+    const d = { audio, video: v, src, sample, prevVolume: v.volume, timers: [], handlers: [] };
+    // where the audio should be for the video's current time (the sample loops)
+    const target = () => (sample && audio.duration ? v.currentTime % audio.duration : v.currentTime);
     v.volume = d.prevVolume * settings.duck;
 
     const on = (ev, fn) => {
@@ -160,7 +204,7 @@
       d.handlers.push([ev, fn]);
     };
     const seek = () => {
-      try { audio.currentTime = v.currentTime; } catch (_) {}
+      try { audio.currentTime = target(); } catch (_) {}
     };
     on("play", () => { seek(); audio.play().catch(() => {}); });
     on("pause", () => audio.pause());
@@ -180,7 +224,7 @@
     let reportedSync = false;
     d.timers.push(setInterval(() => {
       if (v.paused || audio.paused) return;
-      const drift = Math.abs(audio.currentTime - v.currentTime) * 1000;
+      const drift = Math.abs(audio.currentTime - target()) * 1000;
       if (drift > 80) {
         seek();
         if (reportedSync && Date.now() - lastResync > 5000) {
@@ -193,7 +237,7 @@
       }
     }, 250));
     audio.addEventListener("error", () => report("error", { detail: "no se pudo cargar la pista en español" }));
-    report("started");
+    report("started", sample ? { detail: "sample" } : {});
 
     dub = d;
     seek();
@@ -209,6 +253,7 @@
     d.handlers.forEach(([ev, fn]) => d.video.removeEventListener(ev, fn));
     d.audio.pause();
     d.audio.removeAttribute("src");
+    URL.revokeObjectURL(d.src);
     d.video.volume = d.prevVolume;
     report("stopped");
     render();

@@ -1,0 +1,20 @@
+[package]
+name = "colombo-audio"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Colomboracle audio library: per-video dubbed tracks, ffmpeg transcoding, tagging, zip export/import"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+thiserror = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+id3 = "1"
+time = { version = "0.3", features = ["formatting"] }
+directories = "6"
+
+[dev-dependencies]
+tempfile = "3"

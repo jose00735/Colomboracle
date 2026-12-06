@@ -22,6 +22,20 @@
       <label class="check"><input id="autoDub" type="checkbox"> Doblar automáticamente al abrir un video</label>
       <p class="muted">Atajo: <kbd>Alt</kbd>+<kbd>E</kbd> cambia entre inglés y español.</p>
     </section>
+    <section class="card">
+      <h2>Audio de prueba</h2>
+      <p class="muted">Ruido con un pitido cada segundo. Sirve para comprobar que el sonido del video de verdad se reemplaza.</p>
+      <div class="row"><button id="sampleListen" type="button">Escuchar aquí</button><span id="sampleStatus" role="status"></span></div>
+      <label class="check"><input id="testSample" type="checkbox"> Modo prueba: el botón del video reproduce este audio en lugar del doblaje</label>
+    </section>
+    <section class="card">
+      <h2>Asignar un MP3 a un video</h2>
+      <p class="muted">Elige un video que hayas abierto en MyLearn y su MP3. Se guarda en la app como
+        «Curso - Módulo - Video», marcado como de ese video, y se usa en lugar de doblarlo.</p>
+      <label>Video <select id="video"></select></label>
+      <label>Archivo MP3 <input id="mp3" type="file" accept=".mp3,audio/mpeg"></label>
+      <div class="row"><button id="assign" type="button">Asignar</button><button id="reloadVideos" type="button" class="secondary">Actualizar lista</button><span id="assignStatus" role="status"></span></div>
+    </section>
     <p class="muted">ID de la extensión: <code id="extid"></code></p>
   </main>
   <script src="options.js"></script>

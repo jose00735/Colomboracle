@@ -1,6 +1,6 @@
 [package]
 name = "colomboracle"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 description = "Colomboracle desktop app"
@@ -24,6 +24,8 @@ rand = "0.9"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 toml = "0.8"
+colombo-audio = { version = "0.1.0", path = "../colombo-audio" }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

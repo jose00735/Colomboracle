@@ -41,6 +41,10 @@ impl AppConfig {
             c.token = new_token();
             let _ = c.save();
         }
+        // For running a second copy (tests) next to the installed app.
+        if let Some(port) = std::env::var("COLOMBORACLE_PORT").ok().and_then(|p| p.parse().ok()) {
+            c.port = port;
+        }
         c
     }
 

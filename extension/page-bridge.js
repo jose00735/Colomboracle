@@ -9,6 +9,18 @@
   const seen = new WeakSet();
   let lastSent = "";
 
+  // Course / module / video names, read from the MyLearn playlist (see docs/mylearn-discovery.md).
+  function names() {
+    const txt = (e) => (e ? e.textContent.replace(/\s+/g, " ").trim() : "");
+    const course = document.title.replace(/\s*-\s*Oracle MyLearn\s*$/, "").trim();
+    const comp = location.pathname.split("/").filter(Boolean).pop() || "";
+    const item = document.getElementById("playlistComponent-" + comp) || document.querySelector("[id^='playlistComponent-'].compActive");
+    const video = txt(item && item.querySelector("h3"));
+    const mod = item && item.closest("oj-collapsible[id^='module-id-']");
+    const head = mod && (mod.querySelector("[slot='header']") || mod.querySelector(".oj-collapsible-header-wrapper"));
+    return { course, module: txt(head), video };
+  }
+
   function describe(player) {
     const mi = player.mediainfo;
     if (!mi || !mi.id) return null;
@@ -27,13 +39,14 @@
       mp4: mp4 ? mp4.src : null,
       captions,
       pageUrl: location.href,
+      ...names(),
     };
   }
 
   function send(player) {
     const info = describe(player);
     if (!info) return;
-    const key = info.mediaId + "|" + info.pageUrl;
+    const key = [info.mediaId, info.pageUrl, info.module, info.video].join("|");
     if (key === lastSent) return;
     lastSent = key;
     window.postMessage({ source: TAG, type: "media", info }, location.origin);

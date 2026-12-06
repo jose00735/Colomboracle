@@ -8,7 +8,7 @@ header h1 { font-size: 18px; margin: 0; }
 .card { background: var(--spider-blue-ink); border: 1px solid var(--web-line); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
 h2 { font-size: 15px; margin: 0 0 10px; }
 label { display: block; margin: 10px 0; }
-label input:not([type=checkbox]) { display: block; width: 100%; margin-top: 4px; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--web-line); background: var(--spider-blue-night); color: var(--lens-white); }
+label input:not([type=checkbox]), label select { display: block; width: 100%; margin-top: 4px; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--web-line); background: var(--spider-blue-night); color: var(--lens-white); }
 label.check { display: flex; gap: 8px; align-items: center; }
 button { background: var(--spider-red); color: var(--lens-white); border: 0; border-radius: 6px; padding: 7px 14px; font-weight: 600; cursor: pointer; }
 button:hover { background: var(--spider-red-deep); }
@@ -20,3 +20,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--lens-white)
 .warn { color: var(--warn); }
 .warn::before { content: "⚠ "; }
 code, kbd { background: var(--spider-blue-night); border: 1px solid var(--web-line); border-radius: 4px; padding: 1px 5px; }
+button.secondary { background: transparent; border: 1px solid var(--web-line); }
+button.secondary:hover { background: var(--spider-blue); }
+button:disabled { opacity: .5; cursor: default; }
+input[type=file] { color: #b9c2e0; }

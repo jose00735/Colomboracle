@@ -3,11 +3,13 @@
 
 mod activity;
 mod appcfg;
+mod audios;
 mod companion;
 mod extension;
 mod models;
 mod status;
 mod theme;
+mod tools;
 
 use activity::{Activity, Source};
 use appcfg::AppConfig;
@@ -20,6 +22,7 @@ use models::{Models, Status, human};
 enum Page {
     Estado,
     Modelos,
+    Audios,
     Acerca,
 }
 
@@ -31,10 +34,13 @@ struct ColomboApp {
     companion: Companion,
     cfg: AppConfig,
     status: status::StatusUi,
+    audios: audios::AudiosUi,
     logo: Option<cpui::Bitmap>,
     waker_set: bool,
     move_files: bool,
     confirm_remove: Option<String>,
+    /// Last time we checked for ffmpeg / started fetching it.
+    ffmpeg_check: Option<std::time::Instant>,
     /// Result of the last extension reinstall: (ok, message, folder).
     ext_result: Option<(bool, String)>,
 }
@@ -42,14 +48,29 @@ struct ColomboApp {
 impl ColomboApp {
     fn new() -> Self {
         // `--about` opens on the About screen (used by the installer's help text and for checks).
-        let page = if std::env::args().any(|a| a == "--about") { Page::Acerca } else { Page::Estado };
+        let page = if std::env::args().any(|a| a == "--about") {
+            Page::Acerca
+        } else if std::env::args().any(|a| a == "--audios") {
+            Page::Audios
+        } else {
+            Page::Estado
+        };
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build().expect("tokio runtime");
         let log = Activity::new();
         log.info(Source::App, format!("Colomboracle {} iniciado.", env!("CARGO_PKG_VERSION")));
         let cfg = AppConfig::load();
-        let companion = Companion::new(log.clone(), cfg.token.clone());
-        companion.start(rt.handle(), cfg.port);
         let models = Models::new(rt.handle().clone()).map_err(|e| e.to_string());
+        let models_root = models.as_ref().map(|m| m.store_root()).unwrap_or_default();
+        let lib_root = colombo_audio::library::default_root();
+        let library = match colombo_audio::Library::open(&lib_root) {
+            Ok(l) => l,
+            Err(e) => {
+                log.error(Source::App, format!("No se pudo abrir la biblioteca de audios: {e}"));
+                colombo_audio::Library::open(std::env::temp_dir().join("Colomboracle-audios")).expect("audio library")
+            }
+        };
+        let companion = Companion::new(log.clone(), cfg.token.clone(), library, models_root);
+        companion.start(rt.handle(), cfg.port);
         match &models {
             Ok(m) => log.info(Source::Models, format!("Carpeta de modelos: {}", m.store_root().display())),
             Err(e) => log.error(Source::Models, format!("No se pudo abrir la carpeta de modelos: {e}")),
@@ -62,11 +83,13 @@ impl ColomboApp {
             companion,
             cfg,
             status: status::StatusUi::default(),
+            audios: audios::AudiosUi::default(),
             logo: window_icon(),
             waker_set: false,
             move_files: true,
             confirm_remove: None,
             ext_result: None,
+            ffmpeg_check: None,
         }
     }
 }
@@ -81,6 +104,8 @@ impl App for ColomboApp {
                 m.set_waker(ui.waker());
             }
             m.poll_folder_change();
+            *self.companion.0.models_root.lock().unwrap() = m.store_root();
+            ensure_ffmpeg(m, &self.log, &mut self.ffmpeg_check);
             for n in m.take_notices() {
                 if n.ok {
                     self.log.ok(Source::Models, n.text.clone());
@@ -111,6 +136,7 @@ impl App for ColomboApp {
                 });
                 ui.separator();
                 ui.sidebar_item(&mut self.page, Page::Estado, "Estado").icon(IconName::Cpu);
+                ui.sidebar_item(&mut self.page, Page::Audios, "Audios").icon(IconName::Music);
                 ui.sidebar_item(&mut self.page, Page::Modelos, "Modelos").icon(IconName::Package);
                 ui.spacer();
                 ui.sidebar_item(&mut self.page, Page::Acerca, "Acerca de").icon(IconName::Info);
@@ -122,6 +148,11 @@ impl App for ColomboApp {
                         self.status.page(ui, &self.companion, models, &self.log, &mut self.cfg)
                     }
                     Page::Modelos => self.models_page(ui),
+                    Page::Audios => {
+                        let root = self.companion.0.models_root.lock().unwrap().clone();
+                        let ff = self.models.as_ref().ok().map(|m| m.status(tools::FFMPEG_ID));
+                        self.audios.page(ui, &self.companion.0.library, &root, ff, &self.log)
+                    }
                     Page::Acerca => self.about_page(ui),
                 });
             });
@@ -196,7 +227,8 @@ impl ColomboApp {
             }
         }
 
-        let specs = m.catalog.models.clone();
+        // ffmpeg is fetched by the app itself (see ensure_ffmpeg); only AI models are listed.
+        let specs: Vec<_> = m.catalog.models.iter().filter(|s| s.role != "tool").cloned().collect();
         for spec in &specs {
             let status = m.status(&spec.id);
             let total: u64 = spec.files.iter().map(|f| f.size).sum();
@@ -364,11 +396,45 @@ fn remove_button(ui: &mut Ui<'_>, confirm: &mut Option<String>, m: &Models, id: 
     }
 }
 
+/// The app gets ffmpeg by itself: if it isn't on this PC, download the pinned build
+/// (resumable, SHA-256 checked) in the background. Checked every 10 min; a failed or
+/// interrupted download simply resumes on the next check.
+fn ensure_ffmpeg(m: &Models, log: &Activity, last: &mut Option<std::time::Instant>) {
+    static UNPACKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // Just finished downloading: unpack ffmpeg.exe right away (off the UI thread).
+    if matches!(m.status(tools::FFMPEG_ID), Status::Installed { .. })
+        && !tools::unpacked(&m.store_root())
+        && !UNPACKING.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        let root = m.store_root();
+        let log = log.clone();
+        std::thread::spawn(move || {
+            match tools::ffmpeg(&root) {
+                Some(p) => log.ok(Source::Models, format!("ffmpeg listo: {}", p.display())),
+                None => log.warn(Source::Models, "No se pudo desempacar ffmpeg."),
+            }
+            UNPACKING.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+    if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(600)) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    let status = m.status(tools::FFMPEG_ID);
+    if status.is_active() || tools::ffmpeg(&m.store_root()).is_some() {
+        return;
+    }
+    let Some(spec) = m.catalog.models.iter().find(|s| s.id == tools::FFMPEG_ID) else { return };
+    log.info(Source::Models, "No hay ffmpeg en este PC: descargándolo (114 MB) para convertir los doblajes a MP3.");
+    m.download(spec);
+}
+
 fn role_label(role: &str) -> &'static str {
     match role {
         "translate" => "Traducción",
         "asr" => "Transcripción",
         "tts" => "Voz",
+        "tool" => "Herramienta",
         _ => "Modelo",
     }
 }
@@ -384,7 +450,7 @@ fn eta(remaining: u64, bps: u64) -> String {
     }
 }
 
-fn today() -> String {
+pub(crate) fn today() -> String {
     let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
     now.format(time::macros::format_description!("[year][month][day]")).unwrap_or_default()
 }
