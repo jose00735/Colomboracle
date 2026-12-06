@@ -1,22 +1,37 @@
 // No console window when started from the Start Menu.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod activity;
+mod appcfg;
+mod companion;
 mod extension;
 mod models;
+mod status;
 mod theme;
+
+use activity::{Activity, Source};
+use appcfg::AppConfig;
+use companion::Companion;
 
 use cpui::{App, Appearance, Color, FileDialog, IconName, Options, Ui};
 use models::{Models, Status, human};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Page {
+    Estado,
     Modelos,
     Acerca,
 }
 
 struct ColomboApp {
+    _rt: tokio::runtime::Runtime,
     page: Page,
     models: Result<Models, String>,
+    log: Activity,
+    companion: Companion,
+    cfg: AppConfig,
+    status: status::StatusUi,
+    logo: Option<cpui::Bitmap>,
     waker_set: bool,
     move_files: bool,
     confirm_remove: Option<String>,
@@ -27,10 +42,27 @@ struct ColomboApp {
 impl ColomboApp {
     fn new() -> Self {
         // `--about` opens on the About screen (used by the installer's help text and for checks).
-        let page = if std::env::args().any(|a| a == "--about") { Page::Acerca } else { Page::Modelos };
+        let page = if std::env::args().any(|a| a == "--about") { Page::Acerca } else { Page::Estado };
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build().expect("tokio runtime");
+        let log = Activity::new();
+        log.info(Source::App, format!("Colomboracle {} iniciado.", env!("CARGO_PKG_VERSION")));
+        let cfg = AppConfig::load();
+        let companion = Companion::new(log.clone(), cfg.token.clone());
+        companion.start(rt.handle(), cfg.port);
+        let models = Models::new(rt.handle().clone()).map_err(|e| e.to_string());
+        match &models {
+            Ok(m) => log.info(Source::Models, format!("Carpeta de modelos: {}", m.store_root().display())),
+            Err(e) => log.error(Source::Models, format!("No se pudo abrir la carpeta de modelos: {e}")),
+        }
         Self {
+            _rt: rt,
             page,
-            models: Models::new().map_err(|e| e.to_string()),
+            models,
+            log,
+            companion,
+            cfg,
+            status: status::StatusUi::default(),
+            logo: window_icon(),
             waker_set: false,
             move_files: true,
             confirm_remove: None,
@@ -41,13 +73,20 @@ impl ColomboApp {
 
 impl App for ColomboApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if !self.waker_set {
+            self.log.set_waker(ui.waker());
+        }
         if let Ok(m) = &mut self.models {
             if !self.waker_set {
                 m.set_waker(ui.waker());
-                self.waker_set = true;
             }
             m.poll_folder_change();
             for n in m.take_notices() {
+                if n.ok {
+                    self.log.ok(Source::Models, n.text.clone());
+                } else {
+                    self.log.warn(Source::Models, n.text.clone());
+                }
                 if n.ok {
                     ui.toast(n.text).success();
                 } else {
@@ -55,20 +94,33 @@ impl App for ColomboApp {
                 }
             }
         }
+        self.waker_set = true;
 
         ui.row().fill().children(|ui| {
             ui.column().w(220).h_fill().p(12).gap(2).bg_surface().children(|ui| {
                 ui.row().gap(10).items_center().px(8).py(10).children(|ui| {
-                    ui.icon(IconName::Globe).text_color(Color::hex(theme::SPIDER_RED));
+                    match &self.logo {
+                        Some(b) => {
+                            ui.image(b).w(26).h(26);
+                        }
+                        None => {
+                            ui.icon(IconName::Globe).text_color(Color::hex(theme::SPIDER_RED));
+                        }
+                    }
                     ui.text("Colomboracle").font_bold();
                 });
                 ui.separator();
+                ui.sidebar_item(&mut self.page, Page::Estado, "Estado").icon(IconName::Cpu);
                 ui.sidebar_item(&mut self.page, Page::Modelos, "Modelos").icon(IconName::Package);
                 ui.spacer();
                 ui.sidebar_item(&mut self.page, Page::Acerca, "Acerca de").icon(IconName::Info);
             });
             ui.scroll().fill().children(|ui| {
                 ui.column().w_fill().p(24).gap(16).children(|ui| match self.page {
+                    Page::Estado => {
+                        let models = self.models.as_ref().ok();
+                        self.status.page(ui, &self.companion, models, &self.log, &mut self.cfg)
+                    }
                     Page::Modelos => self.models_page(ui),
                     Page::Acerca => self.about_page(ui),
                 });
@@ -337,6 +389,10 @@ fn today() -> String {
     now.format(time::macros::format_description!("[year][month][day]")).unwrap_or_default()
 }
 
+fn window_icon() -> Option<cpui::Bitmap> {
+    cpui::Bitmap::from_rgba(64, 64, include_bytes!("../../../assets/icon/icon-64.rgba").to_vec())
+}
+
 fn main() -> Result<(), cpui::Error> {
     // Used by the installer: write the extension files and open chrome://extensions.
     if std::env::args().any(|a| a == "--install-extension") {
@@ -345,10 +401,13 @@ fn main() -> Result<(), cpui::Error> {
         }
         return Ok(());
     }
-    let options = Options::new("Colomboracle")
+    let mut options = Options::new("Colomboracle")
         .size(980, 720)
         .min_size(760, 520)
         .appearance(Appearance::Dark)
         .themes(theme::light(), theme::dark());
+    if let Some(icon) = window_icon() {
+        options = options.icon(icon);
+    }
     cpui::run(options, ColomboApp::new())
 }

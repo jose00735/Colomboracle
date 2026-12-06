@@ -14,12 +14,18 @@ async function api(path, init = {}) {
     const res = await fetch(`http://127.0.0.1:${port}${path}`, {
       ...init,
       signal: ctl.signal,
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(init.headers || {}) },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        "X-Colomboracle-Ext": chrome.runtime.getManifest().version,
+        ...(init.headers || {}),
+      },
     });
     if (res.status === 401 || res.status === 403) {
       return { ok: false, error: "El código de emparejamiento no coincide. Cópialo de la app (Ajustes) a las opciones de la extensión." };
     }
     if (!res.ok) return { ok: false, error: `La app respondió ${res.status}` };
+    if (res.status === 204) return { ok: true, body: null };
     return { ok: true, body: await res.json() };
   } catch (_) {
     return { ok: false, error: "No encuentro la app Colomboracle. ¿Está abierta?" };
@@ -41,6 +47,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
         const r = await api(`/jobs/${encodeURIComponent(msg.id)}`);
         return r.ok ? { ok: true, job: withTrackUrl(r.body, await cfg()) } : r;
       }
+      case "event":
+        return api("/events", { method: "POST", body: JSON.stringify(msg.event) });
       case "job-for": {
         const r = await api(`/jobs?mediaId=${encodeURIComponent(msg.mediaId)}`);
         return r.ok ? { ok: true, job: r.body && withTrackUrl(r.body, await cfg()) } : r;

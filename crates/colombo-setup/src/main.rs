@@ -235,6 +235,10 @@ impl Setup {
     }
 }
 
+fn window_icon() -> Option<cpui::Bitmap> {
+    cpui::Bitmap::from_rgba(64, 64, include_bytes!("../../../assets/icon/icon-64.rgba").to_vec())
+}
+
 fn main() -> Result<(), cpui::Error> {
     let me = std::env::current_exe().ok();
     let uninstall = std::env::args().any(|a| a == "--uninstall")
@@ -245,10 +249,13 @@ fn main() -> Result<(), cpui::Error> {
     dark.border = Color::hex(0x2A3A6B);
     dark.foreground = Color::hex(0xF5F7FF);
     dark.muted_foreground = Color::hex(0xB9C2E0);
-    let options = Options::new(if uninstall { "Desinstalar Colomboracle" } else { "Instalar Colomboracle" })
+    let mut options = Options::new(if uninstall { "Desinstalar Colomboracle" } else { "Instalar Colomboracle" })
         .size(640, 600)
         .resizable(false)
         .appearance(Appearance::Dark)
         .themes(Theme::light().with_accent(Color::hex(RED)), dark);
+    if let Some(icon) = window_icon() {
+        options = options.icon(icon);
+    }
     cpui::run(options, Setup::new(uninstall))
 }

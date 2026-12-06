@@ -137,6 +137,13 @@
     }, 1000);
   }
 
+  // ---------- reports to the app's activity log ----------
+  let lastResync = 0;
+  function report(state, extra = {}) {
+    if (!media) return;
+    ask({ type: "event", event: { state, mediaId: media.mediaId, ...extra } });
+  }
+
   // ---------- synced playback ----------
   function startPlayback() {
     const v = video();
@@ -169,11 +176,24 @@
       audio.volume = Math.min(1, d.prevVolume);
       audio.muted = v.muted;
     });
-    // drift correction: nudge if > 80 ms apart
+    // drift correction: nudge if > 80 ms apart; tell the app once we're in sync
+    let reportedSync = false;
     d.timers.push(setInterval(() => {
       if (v.paused || audio.paused) return;
-      if (Math.abs(audio.currentTime - v.currentTime) > 0.08) seek();
+      const drift = Math.abs(audio.currentTime - v.currentTime) * 1000;
+      if (drift > 80) {
+        seek();
+        if (reportedSync && Date.now() - lastResync > 5000) {
+          lastResync = Date.now();
+          report("resync", { driftMs: drift });
+        }
+      } else if (!reportedSync) {
+        reportedSync = true;
+        report("synced", { driftMs: drift });
+      }
     }, 250));
+    audio.addEventListener("error", () => report("error", { detail: "no se pudo cargar la pista en español" }));
+    report("started");
 
     dub = d;
     seek();
@@ -190,6 +210,7 @@
     d.audio.pause();
     d.audio.removeAttribute("src");
     d.video.volume = d.prevVolume;
+    report("stopped");
     render();
   }
 })();

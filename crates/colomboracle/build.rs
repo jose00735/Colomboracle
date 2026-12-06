@@ -30,4 +30,15 @@ fn main() {
     src.push_str("];\n");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("extension_files.rs");
     std::fs::write(out, src).unwrap();
+
+    // Exe icon (Explorer, taskbar, shortcuts).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let ico = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon/colomboracle.ico");
+        println!("cargo:rerun-if-changed={}", ico.display());
+        let mut r = winresource::WindowsResource::new();
+        r.set_icon(ico.to_str().unwrap());
+        r.set("ProductName", "Colomboracle");
+        r.set("FileDescription", "Colomboracle");
+        r.compile().expect("embedding the icon (needs rc.exe from the Windows SDK)");
+    }
 }

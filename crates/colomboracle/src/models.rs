@@ -46,7 +46,7 @@ struct Shared {
 }
 
 pub struct Models {
-    rt: tokio::runtime::Runtime,
+    rt: tokio::runtime::Handle,
     waker: Option<Waker>,
     pub catalog: Catalog,
     pub settings: Settings,
@@ -83,12 +83,7 @@ pub fn human(b: u64) -> String {
 }
 
 impl Models {
-    pub fn new() -> Result<Self, Error> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|e| Error::Io("starting runtime".into(), e))?;
+    pub fn new(rt: tokio::runtime::Handle) -> Result<Self, Error> {
         let settings = Settings::load(&config::config_path())?;
         let store = Store::open(&settings.models_dir)?;
         let catalog = Catalog::parse(CATALOG_TOML)?;

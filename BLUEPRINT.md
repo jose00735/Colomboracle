@@ -278,6 +278,13 @@ Models are big (up to 9 GB) and the network can be very lossy, so downloads are 
 - **Chrome can't be installed into silently.** Off-store extensions can only be added with *Developer mode → Load unpacked* (Chrome 137+ also dropped `--load-extension`, and registry/policy force-installs only work for Web Store items or managed PCs). So the user clicks *Load unpacked* once. The manifest `key` pins the ID to `kjefihkdlofoohdnifgondlfdlfngcop`, so later reinstalls are just ⟳ Reload and settings survive. The private key is `keys/extension.pem` (git-ignored; back it up).
 - **Extension MVP** (`extension/`): MAIN-world bridge reads `player.mediainfo`; content script injects the *Doblar al español* button before the captions button, re-attaches when the SPA rebuilds the player, plays the companion's track in an `<audio>` element synced to the video (drift > 80 ms corrected every 250 ms), ducks the original volume, `Alt+E` toggles. Background worker calls the companion on `127.0.0.1:47800` with `Authorization: Bearer <pairing token>`: `GET /health`, `POST /jobs`, `GET /jobs/{id}`, `GET /jobs?mediaId=`. The companion server itself is M3 and doesn't exist yet, so today the button reports that the app isn't reachable.
 
+## 8.3 Estado panel, companion server and icon (v0.2.0)
+
+- **Estado** is the app's first screen: app/server status, Chrome extension (connected, version, last contact, rejected pairing attempts), system and app memory, the **pairing code** (show/copy/regenerate), models per role (installed; *loaded* stays "No cargado" until the M2 engines exist), recent dub jobs as a 5-step tracker (Pedido recibido → Transcripción → Traducción → Voz → Sincronía), and a filterable **activity log** (also written to `%LOCALAPPDATA%\Colomboracle\data\logs\colomboracle.log`).
+- **Companion server** (start of M3) on `127.0.0.1:47800`: `GET /health`, `POST /jobs`, `GET /jobs/{id}`, `GET /jobs?mediaId=`, `POST /events`. Requires `Authorization: Bearer <pairing code>` (stored in `app.toml`) and refuses any `Origin` other than the extension. Jobs fetch the English 3Play captions (with retries), validate WebVTT, and cache `captions_en.vtt` + `segments_en.json` under `%LOCALAPPDATA%\Colomboracle\data\cache\<mediaId>`; they stop honestly at translation until M2.
+- The extension sends its version (`X-Colomboracle-Ext`) and playback events (`started`, `synced` with drift, `resync`, `stopped`, `error`) so sync shows up in the log.
+- **Icon:** an original Spider-Man-style mask drawn by `tools/make_icon.py` (exe icon via `winresource`, window icon, sidebar logo, extension icons). Personal use only: the mask design is Marvel's, so don't publish it to a store.
+
 ## 9. Milestones and order of work
 
 | # | Milestone | Done when |
