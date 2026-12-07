@@ -4,12 +4,17 @@
 mod activity;
 mod appcfg;
 mod audios;
+mod celular;
+mod asr;
 mod companion;
+mod engines;
 mod extension;
 mod models;
 mod status;
 mod theme;
 mod tools;
+mod translate;
+mod voz;
 
 use activity::{Activity, Source};
 use appcfg::AppConfig;
@@ -35,6 +40,7 @@ struct ColomboApp {
     cfg: AppConfig,
     status: status::StatusUi,
     audios: audios::AudiosUi,
+    celular: celular::CelularUi,
     logo: Option<cpui::Bitmap>,
     waker_set: bool,
     move_files: bool,
@@ -52,6 +58,8 @@ impl ColomboApp {
             Page::Acerca
         } else if std::env::args().any(|a| a == "--audios") {
             Page::Audios
+        } else if std::env::args().any(|a| a == "--modelos") {
+            Page::Modelos
         } else {
             Page::Estado
         };
@@ -70,6 +78,7 @@ impl ColomboApp {
             }
         };
         let companion = Companion::new(log.clone(), cfg.token.clone(), library, models_root);
+        companion.0.prefer_mylearn_es.store(cfg.spanish_from_mylearn, std::sync::atomic::Ordering::SeqCst);
         companion.start(rt.handle(), cfg.port);
         match &models {
             Ok(m) => log.info(Source::Models, format!("Carpeta de modelos: {}", m.store_root().display())),
@@ -84,6 +93,7 @@ impl ColomboApp {
             cfg,
             status: status::StatusUi::default(),
             audios: audios::AudiosUi::default(),
+            celular: celular::CelularUi::default(),
             logo: window_icon(),
             waker_set: false,
             move_files: true,
@@ -210,6 +220,7 @@ impl ColomboApp {
                 });
             }
         });
+        self.celular.card(ui, m, &self.log);
         if let Some([p]) = ui.file_dialog_result("models-dir") {
             let p = p.clone();
             m.change_folder(p, self.move_files);
@@ -435,6 +446,7 @@ fn role_label(role: &str) -> &'static str {
         "asr" => "Transcripción",
         "tts" => "Voz",
         "tool" => "Herramienta",
+        "engine" => "Motor",
         _ => "Modelo",
     }
 }

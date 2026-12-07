@@ -7,6 +7,7 @@
   let job = null; // { id, state, progress, trackUrl, error }
   let pollTimer = null;
   let dub = null; // { audio, video, timers, prevVolume }
+  let subsOn = false; // Spanish script shown as subtitles in the player
   let settings = { duck: 0.1, autoDub: false, testSample: false };
 
   chrome.storage.local.get({ duck: 0.1, autoDub: false, testSample: false }).then((s) => (settings = s));
@@ -40,6 +41,7 @@
       if (!media || media.mediaId !== e.data.info.mediaId) {
         stopDub();
         job = null;
+        subsOn = false; // the subtitles belonged to the previous lesson's player
         clearInterval(pollTimer);
       }
       media = e.data.info;
@@ -87,6 +89,12 @@
       state = "ready"; text = "Probar audio"; title = "Modo prueba: reemplaza el sonido del video con ruido y pitidos (Alt+E)";
     } else if (dub) {
       state = "playing-es"; text = "ES ✓"; title = "Escuchando en español. Clic para volver al inglés (Alt+E)";
+    } else if (job && job.state === "script") {
+      state = subsOn ? "playing-es" : "ready";
+      text = subsOn ? "Subtítulos ES ✓" : "Subtítulos en español";
+      title = subsOn
+        ? "Mostrando el guion en español como subtítulos. Clic para quitarlos (Alt+E)"
+        : `Falta la voz${job.error ? ": " + job.error : ""}. Mientras tanto, clic para ver el guion como subtítulos (Alt+E)`;
     } else if (job && job.state === "ready") {
       state = "ready"; text = "Escuchar en español"; title = "El doblaje está listo (Alt+E)";
     } else if (job && job.state === "error") {
@@ -103,6 +111,7 @@
     if (dub) return stopDub();
     if (settings.testSample) return startSample();
     if (job && job.state === "ready") return startPlayback();
+    if (job && job.state === "script") return toggleSubs();
     startDub();
   }
 
@@ -127,7 +136,7 @@
     const r = await ask({ type: "job-for", mediaId: media.mediaId });
     if (r && r.ok && r.job) {
       job = r.job;
-      if (job.state !== "ready" && job.state !== "error") poll();
+      if (!["ready", "error", "script"].includes(job.state)) poll();
     }
     render();
   }
@@ -144,6 +153,7 @@
     job = r.job;
     render();
     if (job.state === "ready") return startPlayback(); // this video already had an audio
+    if (job.state === "script") return toggleSubs(); // its Spanish script was ready already
     poll();
   }
 
@@ -155,11 +165,30 @@
       if (!r || !r.ok) return; // transient; keep polling
       job = r.job;
       render();
-      if (job.state === "ready" || job.state === "error") {
+      if (["ready", "error", "script"].includes(job.state)) {
         clearInterval(pollTimer);
         if (job.state === "ready" && settings.autoDub) startPlayback();
       }
     }, 1000);
+  }
+
+  // ---------- Spanish script as subtitles (while the voice isn't ready) ----------
+  async function toggleSubs() {
+    if (!media) return;
+    if (subsOn) {
+      subsOn = false;
+      window.postMessage({ source: "colomboracle-content", type: "subs-off" }, location.origin);
+      return render();
+    }
+    const r = await ask({ type: "subtitles", mediaId: media.mediaId });
+    if (!r || !r.ok || !r.cues || !r.cues.length) {
+      job = { ...(job || {}), state: "error", error: (r && r.error) || "No se pudo traer el guion en español" };
+      return render();
+    }
+    subsOn = true;
+    window.postMessage({ source: "colomboracle-content", type: "subs", cues: r.cues }, location.origin);
+    report("subtitles");
+    render();
   }
 
   // ---------- reports to the app's activity log ----------

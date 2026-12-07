@@ -4,9 +4,14 @@
 //! Every request must carry `Authorization: Bearer <pairing code>`; requests from a
 //! browser page (any `Origin` other than this extension) are refused.
 //!
-//! Pipeline today: the English transcript comes from MyLearn's own captions (3Play),
-//! which is real and done here. Translation and voice need the inference engines
-//! (milestone M2); until then a job stops after the transcript and says so.
+//! Pipeline:
+//! 1. Spanish script straight from MyLearn's Spanish captions when they exist and the user
+//!    prefers that (setting), otherwise:
+//! 2. English transcript from MyLearn's English captions, or Whisper on the video's audio
+//!    when there are none (`asr.rs`);
+//! 3. translation with the local model in llama-server (`translate.rs`), in the queue;
+//! 4. voice: not wired yet; the job stops (or waits, if prepared in advance) with the
+//!    Spanish script saved.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -42,7 +47,8 @@ pub struct Job {
     #[serde(rename = "mediaId")]
     pub media_id: String,
     pub title: String,
-    /// queued | working | ready | error (what the extension expects)
+    /// queued | working | waiting | script | ready | error (what the extension expects).
+    /// `script`: the Spanish script is ready (usable as subtitles) and the voice isn't.
     pub state: String,
     pub stage: String,
     pub progress: f32,
@@ -99,6 +105,16 @@ pub struct Inner {
     pub models_root: Mutex<PathBuf>,
     pub queue: Mutex<Vec<Queued>>,
     wake_worker: tokio::sync::Notify,
+    /// Use MyLearn's Spanish captions as the script when a video has them (setting).
+    pub prefer_mylearn_es: std::sync::atomic::AtomicBool,
+    /// One Whisper at a time (it takes every CPU core).
+    asr_turn: tokio::sync::Mutex<()>,
+    /// The translation model, loaded on the GPU while there is work.
+    llama: tokio::sync::Mutex<Option<crate::translate::LlamaServer>>,
+    /// Which translation model is loaded (for the Estado screen).
+    pub loaded_model: Mutex<Option<&'static str>>,
+    /// The XTTS voice, loaded (CPU) while there is work.
+    voz: tokio::sync::Mutex<Option<crate::voz::Voz>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +150,14 @@ struct Media {
     duration: f64,
     #[serde(default)]
     captions: Vec<Caption>,
+    /// HLS master (has a separate English audio rendition) and progressive MP4, for Whisper.
+    #[serde(default)]
+    hls: Option<String>,
+    #[serde(default)]
+    mp4: Option<String>,
+    /// What the player listed (format · server), to explain a missing address in the log.
+    #[serde(default)]
+    source_types: Vec<String>,
     #[serde(default)]
     course: String,
     #[serde(default)]
@@ -216,6 +240,11 @@ impl Companion {
             models_root: Mutex::new(models_root),
             queue: Mutex::new(Vec::new()),
             wake_worker: tokio::sync::Notify::new(),
+            prefer_mylearn_es: std::sync::atomic::AtomicBool::new(true),
+            asr_turn: tokio::sync::Mutex::new(()),
+            llama: tokio::sync::Mutex::new(None),
+            loaded_model: Mutex::new(None),
+            voz: tokio::sync::Mutex::new(None),
         }))
         .restore_queue()
     }
@@ -225,8 +254,10 @@ impl Companion {
         let saved: Vec<Queued> = std::fs::read(queue_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut kept = Vec::new();
         for q in saved {
-            // only if its transcript is still in the cache
-            if !self.0.cache.join(safe(&q.media_id)).join("segments_en.json").is_file() {
+            // only if its transcript (or Spanish script) is still in the cache
+            let dir = self.0.cache.join(safe(&q.media_id));
+            let has = ["segments_en.json", "segments_es_mylearn.json", "segments_es_ia.json"].iter().any(|f| dir.join(f).is_file());
+            if !has {
                 continue;
             }
             self.0.jobs.lock().unwrap().push(Job {
@@ -286,8 +317,7 @@ impl Companion {
 
     /// Remove finished/stopped jobs from the list (the queue is untouched).
     pub fn clear_finished(&self) {
-        let q: Vec<String> = self.0.queue.lock().unwrap().iter().map(|q| q.id.clone()).collect();
-        self.0.jobs.lock().unwrap().retain(|j| q.contains(&j.id) || (j.state != "ready" && j.state != "error"));
+        self.0.jobs.lock().unwrap().retain(|j| !matches!(j.state.as_str(), "ready" | "error" | "script"));
         self.0.log.wake();
     }
 
@@ -300,37 +330,224 @@ impl Companion {
             };
             match next {
                 Some(item) => self.heavy(item).await,
-                None => self.0.wake_worker.notified().await,
+                None => {
+                    // Nothing left to translate: give the GPU memory back.
+                    if let Some(s) = self.0.llama.lock().await.take() {
+                        s.stop().await;
+                        *self.0.loaded_model.lock().unwrap() = None;
+                        self.0.log.info(Source::Translation, "Cola vacía: el modelo de traducción se descargó de la GPU.");
+                    }
+                    if let Some(v) = self.0.voz.lock().await.take() {
+                        v.stop().await;
+                        self.0.log.info(Source::Voice, "Cola vacía: la voz se descargó de la memoria.");
+                    }
+                    self.0.wake_worker.notified().await
+                }
             }
         }
     }
 
     async fn heavy(&self, item: Queued) {
         let log = &self.0.log;
-        self.update(&item.id, |j| {
-            j.steps[2] = StepState::Running;
-            j.state = "working".into();
-            j.stage = "Traduciendo".into();
-        });
-        // 2. Translation, 3. voice, 4. MP3: the engines aren't wired yet (M2). The job stays
-        // in the saved queue so it runs once they exist.
-        if item.prefetch {
-            log.info(Source::Translation, format!("«{}»: transcripción lista; la traducción espera el motor (M2).", item.title));
+        let dir = self.0.cache.join(safe(&item.media_id));
+        let prefer = self.0.prefer_mylearn_es.load(std::sync::atomic::Ordering::SeqCst);
+        let mylearn = crate::translate::script_path(&dir, true);
+        let ia = crate::translate::script_path(&dir, false);
+        let have_script = (prefer && mylearn.is_file()) || ia.is_file();
+
+        if !have_script {
             self.update(&item.id, |j| {
-                j.steps[2] = StepState::Unavailable;
-                j.state = "waiting".into();
-                j.stage = "Espera el motor (M2)".into();
+                j.steps[2] = StepState::Running;
+                j.state = "working".into();
+                j.stage = "Traduciendo".into();
             });
-        } else {
-            log.warn(
-                Source::Translation,
-                "El motor de traducción (Qwen3 14B / Gemma 3 12B con llama.cpp Vulkan) todavía no está conectado (M2). El doblaje se detiene aquí; la transcripción quedó guardada.",
-            );
-            self.stop(&item.id, 2, "Falta el motor de traducción y voz (M2). La transcripción quedó guardada.");
+            match self.translate(&item, &dir).await {
+                Ok(true) => {}
+                Ok(false) => return self.park(&item.id), // an engine or model is missing
+                Err(e) => {
+                    log.error(Source::Translation, format!("«{}»: la traducción falló: {e}", item.title));
+                    self.stop_failed(&item.id, 2, &format!("La traducción falló: {e}"));
+                    return self.park(&item.id);
+                }
+            }
         }
-        if let Some(q) = self.0.queue.lock().unwrap().iter_mut().find(|q| q.id == item.id) {
+
+        self.update(&item.id, |j| {
+            j.steps[2] = StepState::Done;
+            j.progress = 0.75;
+        });
+
+        // 4. Voice. If it can't run, the Spanish script is still a result on its own
+        // (subtitles in the extension) and the job waits for what's missing.
+        match self.voice(&item, &dir).await {
+            Ok(Some(())) => {
+                self.0.queue.lock().unwrap().retain(|q| q.id != item.id);
+                self.save_queue();
+            }
+            Ok(None) => {} // paused for the video being watched; continues later
+            Err(e) => {
+                log.warn(Source::Voice, format!("«{}»: {e}. El guion en español quedó listo.", item.title));
+                self.update(&item.id, |j| {
+                    j.steps[3] = StepState::Unavailable;
+                    j.state = "script".into();
+                    j.stage = "Guion listo · falta la voz".into();
+                    j.error = Some(e.clone());
+                });
+                self.park(&item.id);
+            }
+        }
+    }
+
+    /// Speak the Spanish script with XTTS and store the MP3. Ok(None) = paused.
+    async fn voice(&self, item: &Queued, dir: &std::path::Path) -> Result<Option<()>, String> {
+        let log = &self.0.log;
+        let root = self.0.models_root.lock().unwrap().clone();
+        let missing = crate::voz::missing_for_voice(&root);
+        if !missing.is_empty() {
+            return Err(format!("para la voz falta instalar {} (Modelos)", crate::engines::join_es(&missing)));
+        }
+        let ffmpeg = crate::tools::ffmpeg(&root).ok_or("falta ffmpeg")?;
+        let prefer = self.0.prefer_mylearn_es.load(std::sync::atomic::Ordering::SeqCst);
+        let mylearn = crate::translate::script_path(dir, true);
+        let path = if prefer && mylearn.is_file() { mylearn } else { crate::translate::script_path(dir, false) };
+        let script: Vec<crate::voz::ScriptCue> = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .ok_or("no encontré el guion en español en la caché")?;
+
+        self.update(&item.id, |j| {
+            j.steps[3] = StepState::Running;
+            j.state = "working".into();
+            j.error = None;
+        });
+        if !crate::voz::env_ready(&root) {
+            self.update(&item.id, |j| j.stage = "Preparando la voz (una sola vez)…".into());
+            let l = log.clone();
+            crate::voz::setup_env(&root, move |m| l.info(Source::Voice, m)).await?;
+        }
+        let mut guard = self.0.voz.lock().await;
+        if !guard.as_mut().is_some_and(|v| v.alive()) {
+            self.update(&item.id, |j| j.stage = "Cargando la voz…".into());
+            log.info(Source::Voice, "Cargando la voz XTTS-v2 (narradora colombiana) en el procesador…");
+            let t0 = Instant::now();
+            *guard = Some(crate::voz::Voz::start(&root).await?);
+            log.ok(Source::Voice, format!("Voz lista en {:.0} s.", t0.elapsed().as_secs_f64()));
+        }
+        let voz = guard.as_mut().unwrap();
+        log.info(Source::Voice, format!("Poniendo voz a «{}»…", item.title));
+        let t0 = Instant::now();
+        let out = dir.join("dub_es.wav");
+        let id = item.id.clone();
+        let me = self.clone();
+        let done = crate::voz::dub(
+            voz,
+            &ffmpeg,
+            &script,
+            &dir.join("voz"),
+            &out,
+            // A look-ahead video steps aside when you ask for the one you're watching.
+            || !item.prefetch || !me.0.queue.lock().unwrap().iter().any(|q| q.id != id && !q.prefetch && !q.parked),
+            |d, t| {
+                self.update(&item.id, |j| {
+                    j.stage = format!("Voz {d}/{t}");
+                    j.progress = 0.75 + 0.2 * d as f32 / t.max(1) as f32;
+                })
+            },
+        )
+        .await;
+        drop(guard);
+        match done? {
+            None => {
+                log.info(Source::Voice, format!("«{}»: voz en pausa; primero el video que estás viendo.", item.title));
+                self.update(&item.id, |j| j.stage = "En pausa: primero el video que estás viendo".into());
+                Ok(None)
+            }
+            Some(()) => {
+                log.ok(Source::Voice, format!("Voz lista para «{}» en {:.0} s.", item.title, t0.elapsed().as_secs_f64()));
+                let meta = self.known_video(&item.media_id).unwrap_or_else(|| VideoMeta {
+                    media_id: item.media_id.clone(),
+                    video: item.title.clone(),
+                    ..Default::default()
+                });
+                self.finish_with_wav(&item.id, &meta, &out)?;
+                let _ = std::fs::remove_file(&out);
+                Ok(Some(()))
+            }
+        }
+    }
+
+    /// The Spanish script of a video as WebVTT (from MyLearn or translated).
+    pub fn script_vtt(&self, media_id: &str) -> PathBuf {
+        self.0.cache.join(safe(media_id)).join("captions_es.vtt")
+    }
+
+    fn park(&self, id: &str) {
+        if let Some(q) = self.0.queue.lock().unwrap().iter_mut().find(|q| q.id == id) {
             q.parked = true;
         }
+    }
+
+    /// Translate the English transcript with the local model. Ok(false) = engine/model missing.
+    async fn translate(&self, item: &Queued, dir: &std::path::Path) -> Result<bool, String> {
+        let log = &self.0.log;
+        let root = self.0.models_root.lock().unwrap().clone();
+        let missing = crate::engines::missing_for_translation(&root);
+        if !missing.is_empty() {
+            let what = crate::engines::join_es(&missing);
+            if item.prefetch {
+                log.info(Source::Translation, format!("«{}»: transcripción lista; para traducir falta {what} (Modelos).", item.title));
+                self.update(&item.id, |j| {
+                    j.steps[2] = StepState::Unavailable;
+                    j.state = "waiting".into();
+                    j.stage = "Falta el motor de traducción".into();
+                });
+            } else {
+                log.warn(Source::Translation, format!("Para traducir falta instalar {what} en Modelos. La transcripción quedó guardada."));
+                self.stop(&item.id, 2, &format!("Falta instalar {what} (Modelos). La transcripción quedó guardada."));
+            }
+            return Ok(false);
+        }
+        let cues: Vec<Cue> = std::fs::read(dir.join("segments_en.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .ok_or("no encontré la transcripción en inglés en la caché")?;
+        let exe = crate::engines::llama_server(&root).ok_or("llama-server no está")?;
+        let (model_id, model) = crate::engines::translate_model(&root).ok_or("no hay modelo de traducción")?;
+
+        let mut guard = self.0.llama.lock().await;
+        let ready = guard.as_mut().is_some_and(|s| s.alive() && s.model_id == model_id);
+        if !ready {
+            if let Some(old) = guard.take() {
+                old.stop().await;
+            }
+            self.update(&item.id, |j| j.stage = "Cargando el modelo de traducción en la GPU…".into());
+            log.info(Source::Translation, format!("Cargando {model_id} en la GPU con llama.cpp (Vulkan)…"));
+            let t0 = Instant::now();
+            let s = crate::translate::LlamaServer::start(&exe, model_id, &model, &self.0.http).await?;
+            log.ok(Source::Translation, format!("Modelo de traducción listo en {:.0} s.", t0.elapsed().as_secs_f64()));
+            *self.0.loaded_model.lock().unwrap() = Some(model_id);
+            *guard = Some(s);
+        }
+        log.info(Source::Translation, format!("Traduciendo «{}» ({} segmentos)…", item.title, cues.len()));
+        let t0 = Instant::now();
+        let base = format!("http://127.0.0.1:{}", crate::translate::PORT);
+        let id = item.id.clone();
+        let es = crate::translate::translate_cues(&self.0.http, &base, &cues, |d, t| {
+            self.update(&id, |j| {
+                j.stage = format!("Traduciendo {d}/{t}");
+                j.progress = 0.3 + 0.4 * d as f32 / t.max(1) as f32;
+            });
+        })
+        .await?;
+        drop(guard);
+        std::fs::write(crate::translate::script_path(dir, false), serde_json::to_vec_pretty(&es).unwrap_or_default())
+            .and_then(|()| std::fs::write(dir.join("captions_es.vtt"), crate::translate::to_vtt(&es)))
+            .map_err(|e| format!("no pude guardar el guion: {e}"))?;
+        log.ok(
+            Source::Translation,
+            format!("Traducción lista: «{}», {} segmentos en {:.0} s ({model_id}).", item.title, es.len(), t0.elapsed().as_secs_f64()),
+        );
+        Ok(true)
     }
 
     pub fn start(&self, rt: &tokio::runtime::Handle, port: u16) {
@@ -378,6 +595,7 @@ impl Companion {
                 put(upload_audio).get(get_audio).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
             )
             .route("/sample.wav", get(sample))
+            .route("/subtitles/{media_id}", get(subtitles))
             .with_state(self.clone())
     }
 
@@ -452,34 +670,69 @@ impl Companion {
             j.progress = 0.05;
         });
 
-        // 1. Transcript from MyLearn's English captions.
-        let en = media.captions.iter().find(|c| c.lang.as_deref().is_some_and(|l| l.to_ascii_lowercase().starts_with("en")));
-        let Some(en) = en else {
-            log.warn(Source::Transcription, format!("«{title}» no trae subtítulos en inglés. Hace falta Whisper, que llega con el motor (M2)."));
-            return self.stop(&id, 1, "Este video no trae subtítulos en inglés y Whisper aún no está conectado (M2).");
+        let dir = self.0.cache.join(safe(&media.media_id));
+        let lang_is = |c: &&Caption, p: &str| {
+            c.lang.as_deref().is_some_and(|l| l.to_ascii_lowercase().starts_with(p))
+                || c.label.as_deref().is_some_and(|l| l.to_ascii_lowercase().starts_with(if p == "en" { "english" } else { "espa" }))
         };
-        log.info(Source::Transcription, format!("Descargando subtítulos en inglés ({}) de «{title}»…", en.label.as_deref().unwrap_or("English")));
-        let vtt = match self.fetch_text(&en.src).await {
-            Ok(t) => t,
-            Err(e) => {
-                log.error(Source::Transcription, format!("No pude descargar los subtítulos: {e}"));
-                return self.stop_failed(&id, 1, &format!("No se pudieron descargar los subtítulos: {e}"));
+
+        // 0. MyLearn already has Spanish captions and the user prefers them: that's the script.
+        if self.0.prefer_mylearn_es.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(es) = media.captions.iter().find(|c| lang_is(c, "es")) {
+                match self.fetch_vtt(&es.src).await {
+                    Ok((vtt, cues)) => {
+                        let script: Vec<crate::translate::EsCue> = cues
+                            .iter()
+                            .map(|c| crate::translate::EsCue { start: c.start, end: c.end, text: c.text.clone(), en: String::new() })
+                            .collect();
+                        let saved = std::fs::create_dir_all(&dir)
+                            .and_then(|()| std::fs::write(dir.join("captions_es.vtt"), &vtt))
+                            .and_then(|()| std::fs::write(crate::translate::script_path(&dir, true), serde_json::to_vec_pretty(&script).unwrap_or_default()));
+                        if let Err(e) = saved {
+                            log.warn(Source::App, format!("No pude guardar el guion en caché: {e}"));
+                        }
+                        log.ok(
+                            Source::Translation,
+                            format!("«{title}»: guion en español tomado de los subtítulos en español de MyLearn ({} segmentos); no hace falta traducir.", script.len()),
+                        );
+                        let mut prefetch = media.prefetch;
+                        self.update(&id, |j| {
+                            j.steps[1] = StepState::Done;
+                            j.steps[2] = StepState::Done;
+                            j.state = "queued".into();
+                            j.stage = "En cola".into();
+                            j.progress = 0.7;
+                            prefetch = j.prefetch;
+                        });
+                        return self.enqueue(&id, &media.media_id, &title, prefetch);
+                    }
+                    Err(e) => log.warn(Source::Translation, format!("Los subtítulos en español no sirvieron ({e}); se traduce con la IA.")),
+                }
+            }
+        }
+
+        // 1. English transcript: MyLearn's English captions, or Whisper on the audio.
+        let (cues, how) = if let Some(en) = media.captions.iter().find(|c| lang_is(c, "en")) {
+            log.info(Source::Transcription, format!("Descargando subtítulos en inglés ({}) de «{title}»…", en.label.as_deref().unwrap_or("English")));
+            match self.fetch_vtt(&en.src).await {
+                Ok((vtt, cues)) => {
+                    let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join("captions_en.vtt"), &vtt));
+                    (cues, "subtítulos humanos de MyLearn")
+                }
+                Err(e) => {
+                    log.error(Source::Transcription, format!("No pude usar los subtítulos en inglés: {e}"));
+                    return self.stop_failed(&id, 1, &e);
+                }
+            }
+        } else {
+            match self.whisper(&id, &media, &title, &dir).await {
+                Some(c) => (c, "Whisper"),
+                None => return,
             }
         };
-        if !vtt.trim_start_matches('\u{feff}').trim_start().starts_with("WEBVTT") {
-            let peek: String = vtt.chars().take(80).collect();
-            log.error(Source::Transcription, format!("Lo que llegó no son subtítulos WebVTT: {peek}"));
-            return self.stop_failed(&id, 1, "El servidor de subtítulos no devolvió un archivo válido (¿enlace vencido?). Recarga la página e inténtalo otra vez.");
-        }
-        let cues = parse_vtt(&vtt);
-        if cues.is_empty() {
-            log.error(Source::Transcription, "Los subtítulos en inglés están vacíos.");
-            return self.stop_failed(&id, 1, "Los subtítulos en inglés están vacíos.");
-        }
         let words: usize = cues.iter().map(|c| c.text.split_whitespace().count()).sum();
         let dir = self.0.cache.join(safe(&media.media_id));
         let saved = std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(dir.join("captions_en.vtt"), &vtt))
             .and_then(|()| std::fs::write(dir.join("segments_en.json"), serde_json::to_vec_pretty(&cues).unwrap_or_default()));
         if let Err(e) = saved {
             log.warn(Source::App, format!("No pude guardar la transcripción en caché: {e}"));
@@ -487,7 +740,7 @@ impl Companion {
         let mins = media.duration / 60.0;
         log.ok(
             Source::Transcription,
-            format!("Transcripción lista: {} segmentos, {words} palabras, {mins:.1} min (subtítulos humanos de MyLearn).", cues.len()),
+            format!("Transcripción lista: {} segmentos, {words} palabras, {mins:.1} min ({how}).", cues.len()),
         );
         // The heavy steps wait their turn in the queue (prefetch may have changed meanwhile).
         let mut prefetch = media.prefetch;
@@ -499,6 +752,86 @@ impl Companion {
             prefetch = j.prefetch;
         });
         self.enqueue(&id, &media.media_id, &title, prefetch);
+    }
+
+    /// Download and check a WebVTT caption file. Err is a message for the user.
+    async fn fetch_vtt(&self, url: &str) -> Result<(String, Vec<Cue>), String> {
+        let vtt = self.fetch_text(url).await.map_err(|e| format!("No se pudieron descargar los subtítulos: {e}"))?;
+        if !vtt.trim_start_matches('\u{feff}').trim_start().starts_with("WEBVTT") {
+            let peek: String = vtt.chars().take(80).collect();
+            self.0.log.warn(Source::Transcription, format!("Lo que llegó no son subtítulos WebVTT: {peek}"));
+            return Err("El servidor de subtítulos no devolvió un archivo válido (¿enlace vencido?). Recarga la página e inténtalo otra vez.".into());
+        }
+        let cues = parse_vtt(&vtt);
+        if cues.is_empty() {
+            return Err("Los subtítulos están vacíos.".into());
+        }
+        Ok((vtt, cues))
+    }
+
+    /// English transcript with Whisper from the video's audio. None = the job was stopped.
+    async fn whisper(&self, id: &str, media: &Media, title: &str, dir: &std::path::Path) -> Option<Vec<Cue>> {
+        let log = &self.0.log;
+        // Transcribed before (with Whisper): reuse it.
+        if let Some(c) = std::fs::read(dir.join("segments_en.json")).ok().and_then(|b| serde_json::from_slice::<Vec<Cue>>(&b).ok()) {
+            if !c.is_empty() {
+                log.info(Source::Transcription, format!("«{title}»: se reutiliza la transcripción guardada."));
+                return Some(c);
+            }
+        }
+        let root = self.0.models_root.lock().unwrap().clone();
+        let missing = crate::engines::missing_for_asr(&root);
+        if !missing.is_empty() {
+            let what = crate::engines::join_es(&missing);
+            log.warn(Source::Transcription, format!("«{title}» no trae subtítulos en inglés; para usar Whisper falta instalar {what} en Modelos."));
+            self.stop(id, 1, &format!("Este video no trae subtítulos en inglés. Para transcribirlo con Whisper falta instalar {what} (Modelos)."));
+            return None;
+        }
+        let Some(src) = media.hls.clone().or_else(|| media.mp4.clone()) else {
+            let seen = if media.source_types.is_empty() {
+                "ninguna fuente (si la extensión es anterior a 0.6.0, recárgala en chrome://extensions)".to_string()
+            } else {
+                media.source_types.join(" | ")
+            };
+            log.error(Source::Transcription, format!("«{title}»: no llegó una dirección de video que ffmpeg pueda leer. El reproductor mostró: {seen}"));
+            self.stop_failed(id, 1, "No llegó una dirección del video para bajar su audio (ver el registro). Recarga la página e inténtalo otra vez.");
+            return None;
+        };
+        let ff = crate::tools::ffmpeg(&root)?;
+        let cli = crate::engines::whisper_cli(&root)?;
+        let model = crate::engines::whisper_model(&root)?;
+        let _ = std::fs::create_dir_all(dir);
+        let wav = dir.join("audio_en.wav");
+        if !wav.is_file() {
+            self.update(id, |j| j.stage = "Bajando el audio del video…".into());
+            log.info(Source::Transcription, format!("«{title}» no trae subtítulos en inglés: bajando solo su audio para Whisper…"));
+            // The signed link expires: this happens right away, not in the queue.
+            if let Err(e) = crate::asr::extract_audio(&ff, &src, &wav).await {
+                log.error(Source::Transcription, format!("«{title}»: {e}"));
+                self.stop_failed(id, 1, &e);
+                return None;
+            }
+        }
+        self.update(id, |j| j.stage = "Espera su turno para Whisper".into());
+        let _turn = self.0.asr_turn.lock().await;
+        self.update(id, |j| {
+            j.stage = "Transcribiendo con Whisper…".into();
+            j.progress = 0.1;
+        });
+        log.info(Source::Transcription, format!("Transcribiendo «{title}» con Whisper (CPU)…"));
+        let t0 = Instant::now();
+        match crate::asr::transcribe(&cli, &model, &wav, dir).await {
+            Ok(c) => {
+                log.ok(Source::Transcription, format!("Whisper terminó «{title}» en {:.0} s.", t0.elapsed().as_secs_f64()));
+                let _ = std::fs::remove_file(&wav);
+                Some(c)
+            }
+            Err(e) => {
+                log.error(Source::Transcription, format!("«{title}»: {e}"));
+                self.stop_failed(id, 1, &e);
+                None
+            }
+        }
     }
 
     async fn fetch_text(&self, url: &str) -> Result<String, String> {
@@ -577,7 +910,6 @@ impl Companion {
 
     /// The end of the dubbing pipeline (M2): WAV → MP3 with ffmpeg, tagged and stored
     /// as `<Course>/<Course - Module - Video>.mp3`, then the job is ready.
-    #[allow(dead_code)] // called by the M2 pipeline once translation and TTS exist
     pub fn finish_with_wav(&self, job_id: &str, meta: &VideoMeta, wav: &std::path::Path) -> Result<(), String> {
         let root = self.0.models_root.lock().unwrap().clone();
         let Some(ff) = crate::tools::ffmpeg(&root) else {
@@ -735,6 +1067,7 @@ async fn event(State(c): State<Companion>, headers: HeaderMap, Json(e): Json<Pla
         }
         "resync" => log.info(Source::Sync, format!("Resincronizado tras un salto{drift}.")),
         "stopped" => log.info(Source::Sync, "Doblaje detenido; el audio original volvió a su volumen."),
+        "subtitles" => log.info(Source::Sync, "El guion en español se muestra como subtítulos en el video."),
         "error" => log.warn(Source::Sync, format!("Problema de reproducción: {}", e.detail.unwrap_or_default())),
         other => log.info(Source::Extension, format!("Evento «{other}»{drift}")),
     }
@@ -853,6 +1186,18 @@ async fn get_audio(State(c): State<Companion>, headers: HeaderMap, Path(media_id
     }
 }
 
+/// The Spanish script as WebVTT (JSON-wrapped, like every answer the extension reads).
+async fn subtitles(State(c): State<Companion>, headers: HeaderMap, Path(media_id): Path<String>) -> Response {
+    if let Err(r) = c.auth(&headers) {
+        return r;
+    }
+    match std::fs::read_to_string(c.script_vtt(&media_id)) {
+        // Cues ready to add to the player: MyLearn's page doesn't let it load blob: links.
+        Ok(vtt) => Json(serde_json::json!({ "vtt": vtt, "cues": parse_vtt(&vtt) })).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "no hay guion en español para ese video").into_response(),
+    }
+}
+
 async fn sample(State(c): State<Companion>, headers: HeaderMap) -> Response {
     if let Err(r) = c.auth(&headers) {
         return r;
@@ -861,7 +1206,7 @@ async fn sample(State(c): State<Companion>, headers: HeaderMap) -> Response {
     ([(header::CONTENT_TYPE, "audio/wav")], colombo_audio::sample::test_wav(20)).into_response()
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Cue {
     pub start: f64,
     pub end: f64,

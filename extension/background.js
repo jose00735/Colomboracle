@@ -51,6 +51,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
         return api("/events", { method: "POST", body: JSON.stringify(msg.event) });
       case "seen":
         return api("/videos", { method: "POST", body: JSON.stringify(msg.media) });
+      case "subtitles": {
+        // The Spanish script (from MyLearn or translated), as WebVTT text.
+        const r = await api(`/subtitles/${encodeURIComponent(msg.mediaId)}`);
+        return r.ok ? { ok: true, cues: (r.body && r.body.cues) || [] } : r;
+      }
       case "audio":
         // The page can't send the pairing code, so the audio travels through here.
         return fetchAudio(msg.path);

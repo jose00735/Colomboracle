@@ -306,6 +306,22 @@ Models are big (up to 9 GB) and the network can be very lossy, so downloads are 
 - Estado → Doblajes shows queue counts, an "Anticipado" badge, "Quitar" per queued job and "Limpiar terminados".
 - Dev overrides: `COLOMBORACLE_CACHE` (cache/queue folder); caption links on `http://127.0.0.1` are fetched as-is for local tests.
 
+### 8.6 Con el celular (0.5.0)
+
+For internet too bad to download the models at home. **Modelos → Con el celular**:
+1. *Antes de salir*: each missing model shows a QR with its official URL (from `models.toml`), size and a copy button; the phone downloads it on a better network.
+2. *De vuelta en casa*: the files are copied to the PC by USB and picked with **Importar archivos descargados…** (`.gguf`, `.bin`, `.zip`). Each file is matched to the catalog by name (or by size if renamed), its size and SHA-256 are checked before anything is touched, then it is renamed into the store (same drive) or copied via `<name>.import` and swapped in (other drive; the original stays). The model is registered (`source = "import"`) once all its files are present. A file that fails a check is left as it was.
+
+(No network receiver: an early version served an upload page on the LAN, removed because it pushed the file over Wi-Fi.)
+
+### 8.7 Engines: Whisper and translation (0.6.0)
+
+- **Engines are catalog entries** (role `engine`, shown in Modelos as "Motor", downloadable or importable like any model, SHA-256 checked): `whisper-cpp-b5907` (official `whisper-bin-x64.zip`, CPU; whisper.cpp publishes no Windows Vulkan build, and a Ryzen 9 5950X runs large-v3-turbo several times faster than real time) and `llama-cpp-b13041-vulkan` (official `llama-…-bin-win-vulkan-x64.zip`). On first use the zip is unpacked to `<models>/<id>/bin/` (`engines.rs`). Every engine process is put in a Windows job object with kill-on-close, so it dies with the app.
+- **Spanish script source** (Estado → *Guion en español*, `app.toml: spanish_from_mylearn`, default on): if the video has MyLearn Spanish captions they become the script (`segments_es_mylearn.json`, `captions_es.vtt`) with no transcription or translation; otherwise, or with "Siempre con la IA", the AI path runs.
+- **Transcription** (`asr.rs`): English captions when present; otherwise ffmpeg pulls only the HLS audio rendition right away (signed links expire) to `audio_en.wav` (16 kHz mono), then `whisper-cli -l en -oj` (one at a time, up to 16 threads) → `segments_en.json`. A saved Whisper transcript is reused.
+- **Translation** (`translate.rs`, in the queue): `llama-server` on `127.0.0.1:47821`, model fully on the GPU (`-ngl 99 -c 8192`), Qwen3 14B if installed else Gemma 3 12B. Batches of 16 cues with the previous 4 as context; the answer is forced by a JSON schema to exactly one line per cue (timing kept); a failing batch is retried, then done line by line. Output `segments_es_ia.json` + `captions_es.vtt`. The model is unloaded when the queue empties.
+- **Voice** is next: jobs stop (or wait, if prepared in advance) at step 4 with the Spanish script saved.
+
 ## 9. Milestones and order of work
 
 | # | Milestone | Done when |

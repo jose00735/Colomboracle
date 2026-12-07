@@ -62,3 +62,62 @@ license = "GPL-3.0"
   mirrors = ["https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"]
   size = 119467219
   sha256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+
+# ---- Engines (run the models above). Official builds; small enough to fetch directly.
+
+[[model]]
+id = "whisper-cpp-b5907"
+name = "Motor de transcripción whisper.cpp b5907 (CPU)"
+role = "engine"
+license = "MIT"
+
+  [[model.file]]
+  name = "whisper-bin-x64.zip"
+  url = "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip"
+  size = 9168428
+  sha256 = "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b"
+
+[[model]]
+id = "llama-cpp-b13041-vulkan"
+name = "Motor de traducción llama.cpp b13041 (Vulkan, Radeon)"
+role = "engine"
+license = "MIT"
+
+  [[model.file]]
+  name = "llama-b13041-bin-win-vulkan-x64.zip"
+  url = "https://github.com/ggml-org/llama.cpp/releases/download/b13041/llama-b13041-bin-win-vulkan-x64.zip"
+  size = 38683520
+  sha256 = "ffacea74db634e3a7db98977f1026e4222fdb8fdd8a738e89ec305c8d82b458a"
+
+# ---- Voice: XTTS-v2 (Coqui), clones the Colombian narrator from a short clip.
+# Coqui Public Model License: non-commercial use only (this is a personal project).
+
+[[model]]
+id = "xtts-v2"
+name = "Voz XTTS-v2 (Coqui, clona la narradora)"
+role = "tts"
+license = "CPML (solo uso no comercial)"
+
+  [[model.file]]
+  name = "model.pth"
+  url = "https://huggingface.co/coqui/XTTS-v2/resolve/6c2b0d75eae4b7047358e3b6bd9325f857d43f77/model.pth"
+  size = 1867929118
+  sha256 = "c7ea20001c6a0a841c77e252d8409f6a74fb423e79b3206a0771ba5989776187"
+
+  [[model.file]]
+  name = "config.json"
+  url = "https://huggingface.co/coqui/XTTS-v2/resolve/6c2b0d75eae4b7047358e3b6bd9325f857d43f77/config.json"
+  size = 4368
+  sha256 = "ef262b1454dd2a77e1461b0b2cd53e19b8a7624cc131b837d36df67356bc75e8"
+
+  [[model.file]]
+  name = "vocab.json"
+  url = "https://huggingface.co/coqui/XTTS-v2/resolve/6c2b0d75eae4b7047358e3b6bd9325f857d43f77/vocab.json"
+  size = 361219
+  sha256 = "928260878a59da8a72a2a5b7687fea29d5106137669d90945430fe17e415304a"
+
+  [[model.file]]
+  name = "speakers_xtts.pth"
+  url = "https://huggingface.co/coqui/XTTS-v2/resolve/6c2b0d75eae4b7047358e3b6bd9325f857d43f77/speakers_xtts.pth"
+  size = 7754818
+  sha256 = "f0f6137c19a4eab0cbbe4c99b5babacf68b1746e50da90807708c10e645b943b"

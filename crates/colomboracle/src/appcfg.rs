@@ -12,11 +12,14 @@ pub const DEFAULT_PORT: u16 = 47800;
 pub struct AppConfig {
     pub port: u16,
     pub token: String,
+    /// Take the Spanish script from MyLearn's Spanish captions when a video has them
+    /// (fast, no GPU); otherwise always translate with the local model.
+    pub spanish_from_mylearn: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self { port: DEFAULT_PORT, token: String::new() }
+        Self { port: DEFAULT_PORT, token: String::new(), spanish_from_mylearn: true }
     }
 }
 

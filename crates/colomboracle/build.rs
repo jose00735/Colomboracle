@@ -31,6 +31,16 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("extension_files.rs");
     std::fs::write(out, src).unwrap();
 
+    // The narrator's reference clip for voice cloning (OpenSLR 72, CC BY-SA 4.0). The .wav
+    // files are kept out of git; a checkout without them builds with an empty clip.
+    let voices = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../voices");
+    for (name, file) in [("narradora.wav", "narradora_co_a.wav")] {
+        let src = voices.join(file);
+        println!("cargo:rerun-if-changed={}", src.display());
+        let bytes = std::fs::read(&src).unwrap_or_default();
+        std::fs::write(PathBuf::from(std::env::var("OUT_DIR").unwrap()).join(name), bytes).unwrap();
+    }
+
     // Exe icon (Explorer, taskbar, shortcuts).
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let ico = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon/colomboracle.ico");

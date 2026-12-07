@@ -51,12 +51,28 @@
   function describe(player) {
     const mi = player.mediainfo;
     if (!mi || !mi.id) return null;
-    const pick = (pred) => (mi.sources || []).find((s) => pred(s) && String(s.src || "").startsWith("https"));
-    const hls = pick((s) => s.type === "application/vnd.apple.mpegurl");
-    const mp4 = pick((s) => s.container === "MP4");
+    // Brightcove describes the same thing in several ways (application/x-mpegURL,
+    // application/vnd.apple.mpegurl, container "MP4" or type video/mp4…): accept them all.
+    const srcs = (mi.sources || [])
+      .map((s) => ({ type: String(s.type || ""), container: String(s.container || ""), src: String(s.src || "").replace(/^http:/, "https:") }))
+      .filter((s) => s.src.startsWith("https"));
+    const hls = srcs.find((s) => /mpegurl/i.test(s.type) || /\.m3u8(\?|$)/i.test(s.src));
+    const mp4 = srcs.find((s) => /^mp4$/i.test(s.container) || /video\/mp4/i.test(s.type) || /\.mp4(\?|$)/i.test(s.src));
+    // For the app's log if no address fits: format and server only, never the signed link.
+    const sourceTypes = (mi.sources || []).map((s) => {
+      let host = "";
+      try { host = new URL(String(s.src || "")).host; } catch (_) {}
+      return [s.type, s.container, s.key_systems ? "DRM" : "", host].filter(Boolean).join(" · ");
+    });
     const captions = (mi.textTracks || mi.text_tracks || [])
       .filter((t) => t.kind === "captions" || t.kind === "subtitles")
-      .map((t) => ({ lang: t.srclang, label: t.label, src: String(t.src || "").replace(/^http:/, "https:") }));
+      .map((t) => {
+        // Brightcove lists an http:// and an https:// link, each signed on its own: rewriting
+        // the http one to https breaks the signature (HTTP 400). Use the https one as listed.
+        const alt = (t.sources || []).map((s) => String(s.src || "")).find((u) => u.startsWith("https:"));
+        const src = String(t.src || "");
+        return { lang: t.srclang, label: t.label, src: src.startsWith("https:") ? src : alt || src.replace(/^http:/, "https:") };
+      });
     return {
       mediaId: `bc:${mi.id}`,
       name: mi.name || "",
@@ -64,16 +80,24 @@
       duration: mi.duration || player.duration() || 0,
       hls: hls ? hls.src : null,
       mp4: mp4 ? mp4.src : null,
+      sourceTypes,
       captions,
       pageUrl: location.href,
       ...names(),
     };
   }
 
-  function send(player) {
+  // The player knows the video's id (loadstart) before its sources and captions arrive:
+  // wait for them (every 0.5 s, up to 15 s), and send again whenever more is known.
+  function send(player, tries = 0) {
     const info = describe(player);
     if (!info) return;
-    const key = [info.mediaId, info.pageUrl, info.module, info.video].join("|");
+    const ready = info.hls || info.mp4 || info.captions.length;
+    if (!ready && tries < 30) {
+      setTimeout(() => send(player, tries + 1), 500);
+      return;
+    }
+    const key = [info.mediaId, info.pageUrl, info.module, info.video, info.hls ? 1 : 0, info.mp4 ? 1 : 0, info.captions.length].join("|");
     if (key === lastSent) return;
     lastSent = key;
     window.postMessage({ source: TAG, type: "media", info }, location.origin);
@@ -86,12 +110,40 @@
     if (quiet) hush(player);
     player.on("play", () => quiet && hush(player));
     player.on("loadedmetadata", () => send(player));
+    player.on("loadeddata", () => send(player));
     player.on("loadstart", () => send(player));
     player.on("dispose", () => {
       lastSent = "";
+      subsTrack = null;
+      before = null;
       window.postMessage({ source: TAG, type: "gone" }, location.origin);
     });
     send(player);
+  }
+
+  // The Spanish script as a text track of the Brightcove player. The cues are added one by
+  // one (MyLearn's security policy doesn't let the player load a blob: link). null removes it
+  // and turns back on whatever subtitles were showing before.
+  let subsTrack = null;
+  let before = null;
+  function showSubs(cues) {
+    const vjs = window.videojs;
+    const player = vjs && vjs.getPlayers && Object.values(vjs.getPlayers()).filter(Boolean)[0];
+    if (!player) return;
+    const all = player.textTracks();
+    const isText = (t) => t.kind === "subtitles" || t.kind === "captions";
+    if (subsTrack) {
+      subsTrack.mode = "disabled";
+      all.removeTrack(subsTrack);
+      subsTrack = null;
+      if (before) before.mode = "showing";
+      before = null;
+    }
+    if (!cues) return;
+    for (let i = 0; i < all.length; i++) if (isText(all[i]) && all[i].mode === "showing") before = all[i];
+    subsTrack = player.addTextTrack("subtitles", "Español (Colomboracle)", "es");
+    for (const c of cues) subsTrack.addCue(new window.VTTCue(c.start, c.end, c.text));
+    for (let i = 0; i < all.length; i++) if (isText(all[i])) all[i].mode = all[i] === subsTrack ? "showing" : "disabled";
   }
 
   function scan() {
@@ -107,6 +159,8 @@
     if (e.data.type === "hello") {
       lastSent = "";
       scan();
+    } else if (e.data.type === "subs" || e.data.type === "subs-off") {
+      showSubs(e.data.type === "subs" ? e.data.cues : null);
     } else if (e.data.type === "quiet") {
       quiet = true;
       const vjs = window.videojs;

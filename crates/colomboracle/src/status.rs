@@ -140,13 +140,29 @@ impl StatusUi {
             });
         });
 
+        // ---- where the Spanish script comes from
+        ui.card().p(16).gap(8).children(|ui| {
+            ui.text("Guion en español").font_semibold();
+            let before = cfg.spanish_from_mylearn;
+            ui.radio(&mut cfg.spanish_from_mylearn, true, "Usar los subtítulos en español de MyLearn cuando el video los tenga");
+            ui.text("Rápido y sin usar la GPU. Si un video no los tiene, se traduce con la IA.").text_sm().muted();
+            ui.radio(&mut cfg.spanish_from_mylearn, false, "Siempre con la IA (subtítulos en inglés o Whisper, y luego Gemma / Qwen)");
+            ui.text("Más lento; la traducción sigue las reglas de Colomboracle (español neutro, términos técnicos en inglés).").text_sm().muted();
+            if cfg.spanish_from_mylearn != before {
+                comp.0.prefer_mylearn_es.store(cfg.spanish_from_mylearn, std::sync::atomic::Ordering::SeqCst);
+                let _ = cfg.save();
+                let how = if cfg.spanish_from_mylearn { "subtítulos en español de MyLearn cuando existan" } else { "siempre con la IA" };
+                log.info(Source::App, format!("Guion en español: {how}."));
+            }
+        });
+
         // ---- models per role
         ui.card().p(16).gap(8).children(|ui| {
             ui.text("Modelos").font_semibold();
             let roles = [
-                ("asr", "Transcripción", "Se usan los subtítulos en inglés de MyLearn; Whisper queda de respaldo."),
+                ("asr", "Transcripción", "Se usan los subtítulos en inglés de MyLearn; Whisper (CPU) solo para videos sin ellos."),
                 ("translate", "Traducción", ""),
-                ("tts", "Voz", "Chatterbox / XTTS: se elige en la prueba M1."),
+                ("tts", "Voz", "XTTS-v2 con la narradora colombiana, en el procesador. La primera vez la app instala Coqui TTS en Python."),
             ];
             for (role, label, note) in roles {
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
@@ -167,14 +183,18 @@ impl StatusUi {
                         ui.text(installed.join(", ")).text_sm();
                     }
                     ui.spacer();
-                    // No inference engine is wired up yet (M2), so nothing is in memory.
-                    ui.badge("No cargado");
+                    let loaded = role == "translate" && comp.0.loaded_model.lock().unwrap().is_some();
+                    if loaded {
+                        ui.badge("Cargado en la GPU");
+                    } else {
+                        ui.badge("No cargado");
+                    }
                 });
                 if !note.is_empty() {
                     ui.text(note).text_sm().muted();
                 }
             }
-            ui.text("Los modelos se cargan en memoria cuando llegue el motor de inferencia (M2: llama.cpp y whisper.cpp con Vulkan).")
+            ui.text("El modelo de traducción se carga en la GPU solo mientras hay videos que traducir; Whisper corre en el procesador. Los motores se instalan en Modelos.")
                 .text_sm()
                 .muted();
         });
@@ -208,7 +228,15 @@ impl StatusUi {
                             }
                             ui.spacer();
                             ui.text(&j.stage).text_sm().muted();
-                            if (j.state == "queued" || j.state == "waiting")
+                            // Each finished stage is usable on its own: the Spanish script can be opened.
+                            let vtt = comp.script_vtt(&j.media_id);
+                            if j.steps[2] == StepState::Done
+                                && vtt.is_file()
+                                && ui.button("Ver guion").icon(IconName::FolderOpen).ghost().small().clicked()
+                            {
+                                let _ = std::process::Command::new("explorer").arg(format!("/select,{}", vtt.display())).spawn();
+                            }
+                            if (j.state == "queued" || j.state == "waiting" || j.state == "script")
                                 && ui.button("Quitar").icon(IconName::Trash).ghost().small().clicked()
                             {
                                 cancel = Some(j.id.clone());
