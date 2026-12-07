@@ -115,6 +115,8 @@ pub struct Inner {
     pub loaded_model: Mutex<Option<&'static str>>,
     /// The XTTS voice, loaded (CPU) while there is work.
     voz: tokio::sync::Mutex<Option<crate::voz::Voz>>,
+    /// Other AI programs holding the GPU (asked about in the UI; translation waits for them).
+    pub rivals: Arc<crate::rivals::Rivals>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,6 +247,7 @@ impl Companion {
             llama: tokio::sync::Mutex::new(None),
             loaded_model: Mutex::new(None),
             voz: tokio::sync::Mutex::new(None),
+            rivals: crate::rivals::Rivals::new(),
         }))
         .restore_queue()
     }
@@ -520,6 +523,7 @@ impl Companion {
             if let Some(old) = guard.take() {
                 old.stop().await;
             }
+            self.wait_for_gpu(item).await;
             self.update(&item.id, |j| j.stage = "Cargando el modelo de traducción en la GPU…".into());
             log.info(Source::Translation, format!("Cargando {model_id} en la GPU con llama.cpp (Vulkan)…"));
             let t0 = Instant::now();
@@ -550,7 +554,41 @@ impl Companion {
         Ok(true)
     }
 
+    /// With another AI on the GPU our model wouldn't fit and would crawl in system RAM, so
+    /// wait until the user closes it or chooses to leave it open (asked in the UI).
+    async fn wait_for_gpu(&self, item: &Queued) {
+        let rivals = &self.0.rivals;
+        rivals.rescan();
+        // Give that first scan a moment, so a rival already there is seen before loading.
+        let _ = tokio::time::timeout(Duration::from_secs(5), rivals.changed.notified()).await;
+        let mut waited = false;
+        loop {
+            let pending = rivals.pending();
+            if pending.is_empty() {
+                if waited {
+                    self.0.log.info(Source::Translation, format!("Ya no hay otra IA pendiente en la GPU; sigo con «{}».", item.title));
+                }
+                return;
+            }
+            if !waited {
+                let names: Vec<&str> = pending.iter().map(|r| r.name.as_str()).collect();
+                self.0.log.warn(
+                    Source::Translation,
+                    format!(
+                        "«{}» espera: {} está usando la GPU. Decide en Colomboracle si la cierras o la dejas abierta (la traducción irá más lenta).",
+                        item.title,
+                        crate::engines::join_es(&names)
+                    ),
+                );
+                self.update(&item.id, |j| j.stage = "En espera: otra IA ocupa la GPU (decide en Colomboracle)".into());
+                waited = true;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), rivals.changed.notified()).await;
+        }
+    }
+
     pub fn start(&self, rt: &tokio::runtime::Handle, port: u16) {
+        self.0.rivals.start(self.0.log.clone());
         let me = self.clone();
         rt.spawn(async move {
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));

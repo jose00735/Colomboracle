@@ -10,6 +10,7 @@ mod companion;
 mod engines;
 mod extension;
 mod models;
+mod rivals;
 mod status;
 mod theme;
 mod tools;
@@ -79,6 +80,7 @@ impl ColomboApp {
         };
         let companion = Companion::new(log.clone(), cfg.token.clone(), library, models_root);
         companion.0.prefer_mylearn_es.store(cfg.spanish_from_mylearn, std::sync::atomic::Ordering::SeqCst);
+        companion.0.rivals.set_never(&cfg.rivals_never_ask);
         companion.start(rt.handle(), cfg.port);
         match &models {
             Ok(m) => log.info(Source::Models, format!("Carpeta de modelos: {}", m.store_root().display())),
@@ -152,7 +154,9 @@ impl App for ColomboApp {
                 ui.sidebar_item(&mut self.page, Page::Acerca, "Acerca de").icon(IconName::Info);
             });
             ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().p(24).gap(16).children(|ui| match self.page {
+                ui.column().w_fill().p(24).gap(16).children(|ui| {
+                    self.rivals_banner(ui);
+                    match self.page {
                     Page::Estado => {
                         let models = self.models.as_ref().ok();
                         self.status.page(ui, &self.companion, models, &self.log, &mut self.cfg)
@@ -164,13 +168,119 @@ impl App for ColomboApp {
                         self.audios.page(ui, &self.companion.0.library, &root, ff, &self.log)
                     }
                     Page::Acerca => self.about_page(ui),
+                    }
                 });
             });
         });
+        self.rivals_dialog(ui);
     }
 }
 
+const RIVALS_DIALOG: &str = "otra-ia";
+
 impl ColomboApp {
+    /// On every page while another AI holds the GPU and nobody has answered yet.
+    fn rivals_banner(&mut self, ui: &mut Ui<'_>) {
+        let pending = self.companion.0.rivals.pending();
+        if pending.is_empty() {
+            return;
+        }
+        let names: Vec<&str> = pending.iter().map(|r| r.name.as_str()).collect();
+        ui.column().w_fill().gap(6).children(|ui| {
+            ui.alert(format!(
+                "{} está usando la memoria de video. Mientras siga abierta, la traducción no cabe en la GPU y va muchísimo más lenta (o espera tu decisión).",
+                engines::join_es(&names)
+            ))
+            .warning()
+            .title("Otra IA está usando la GPU");
+            if ui.button("Decidir…").icon(IconName::Warning).outline().small().clicked() {
+                ui.open_dialog(RIVALS_DIALOG);
+            }
+        });
+    }
+
+    /// Asks, when a new one shows up, whether to close the other AI.
+    fn rivals_dialog(&mut self, ui: &mut Ui<'_>) {
+        let rivals = self.companion.0.rivals.clone();
+        if rivals.take_unseen() {
+            ui.open_dialog(RIVALS_DIALOG);
+            ui.toast("Otra IA está usando la GPU").warning();
+        }
+        let pending = rivals.pending();
+        if pending.is_empty() {
+            if ui.is_dialog_open(RIVALS_DIALOG) {
+                ui.close_dialog(RIVALS_DIALOG);
+            }
+            return;
+        }
+        let log = self.log.clone();
+        let cfg = &mut self.cfg;
+        ui.dialog(RIVALS_DIALOG).title("¿Cierro la otra IA?").children(|ui| {
+            ui.text(
+                "Colomboracle necesita la memoria de video para el modelo de traducción. Con esto abierto no cabe, \
+                 y traducir un video corto puede tardar horas en vez de un minuto.",
+            )
+            .text_sm();
+            for r in &pending {
+                ui.card().p(12).gap(6).w_fill().children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(&r.name).font_semibold();
+                        ui.badge(format!("PID {}", r.pid));
+                        ui.spacer();
+                        ui.text(r.usage()).text_sm();
+                    });
+                    if !r.exe.is_empty() {
+                        ui.text(&r.exe).mono().text_sm().muted().selectable();
+                    }
+                    if let Some(p) = &r.parent {
+                        ui.text(format!("La abrió {}: si cierras solo esta, puede volver a abrirla.", p.name)).text_sm().muted();
+                    }
+                    ui.row().gap(8).children(|ui| {
+                        let mut close = None;
+                        if ui.button("Cerrarla").icon(IconName::Close).danger().small().clicked() {
+                            close = Some(false);
+                        }
+                        if let Some(p) = &r.parent {
+                            if ui.button(format!("Cerrarla junto con {}", p.name)).danger().small().clicked() {
+                                close = Some(true);
+                            }
+                        }
+                        if let Some(with_parent) = close {
+                            match rivals.close(r, with_parent) {
+                                Ok(()) => {
+                                    let also = r.parent.as_ref().filter(|_| with_parent).map(|p| format!(" y {}", p.name)).unwrap_or_default();
+                                    log.ok(Source::App, format!("Cerrada {} (PID {}){also}: la GPU queda para Colomboracle.", r.name, r.pid));
+                                    ui.toast(format!("{} cerrada", r.name)).success();
+                                }
+                                Err(e) => {
+                                    log.error(Source::App, format!("No se pudo cerrar {}: {e}", r.name));
+                                    ui.toast(e).danger();
+                                }
+                            }
+                        }
+                        if ui.button("Dejarla abierta").outline().small().clicked() {
+                            rivals.dismiss(r.pid);
+                            log.info(Source::App, format!("{} (PID {}) sigue abierta por decisión tuya; la traducción irá más lenta.", r.name, r.pid));
+                        }
+                        if ui.button("No volver a preguntar").ghost().small().clicked() {
+                            rivals.never_ask(r);
+                            if !cfg.rivals_never_ask.contains(&r.key()) {
+                                cfg.rivals_never_ask.push(r.key());
+                                let _ = cfg.save();
+                            }
+                            log.info(Source::App, format!("No volveré a preguntar por {}.", r.name));
+                        }
+                    });
+                });
+            }
+            ui.row().w_fill().justify_end().children(|ui| {
+                if ui.button("Decidir después").ghost().clicked() {
+                    ui.close_dialog(RIVALS_DIALOG);
+                }
+            });
+        });
+    }
+
     fn models_page(&mut self, ui: &mut Ui<'_>) {
         ui.heading("Modelos");
         let m = match &mut self.models {

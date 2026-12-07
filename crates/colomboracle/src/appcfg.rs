@@ -15,11 +15,13 @@ pub struct AppConfig {
     /// Take the Spanish script from MyLearn's Spanish captions when a video has them
     /// (fast, no GPU); otherwise always translate with the local model.
     pub spanish_from_mylearn: bool,
+    /// Programs using the GPU that the user said not to ask about again (path, lowercase).
+    pub rivals_never_ask: Vec<String>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self { port: DEFAULT_PORT, token: String::new(), spanish_from_mylearn: true }
+        Self { port: DEFAULT_PORT, token: String::new(), spanish_from_mylearn: true, rivals_never_ask: Vec::new() }
     }
 }
 
