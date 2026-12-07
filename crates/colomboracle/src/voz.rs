@@ -26,6 +26,8 @@ const SCRIPT: &str = include_str!("colombo_voz.py");
 const NARRADORA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/narradora.wav"));
 /// Coqui TTS versions known to load XTTS-v2 with PyTorch 2.x on Windows.
 const COQUI: &str = "coqui-tts>=0.25,<0.28";
+/// XTTS still imports helpers that transformers 5 removed.
+const TRANSFORMERS: &str = "transformers>=4.57,<5";
 /// Used when the PC has no PyTorch yet (CPU build).
 const TORCH_FALLBACK: &str = "2.6.0";
 
@@ -116,11 +118,13 @@ pub async fn setup_env(root: &Path, say: impl Fn(String)) -> Result<(), String> 
         None => format!("Instalando PyTorch {v} (CPU) y Coqui TTS. Descarga de unos 400–600 MB…"),
     });
     let pins = env.join("constraints.txt");
-    std::fs::write(&pins, format!("torch=={v}\ntorchaudio=={v}\n")).map_err(|e| e.to_string())?;
+    // transformers 5 dropped `pytorch_utils.isin_mps_friendly`, which XTTS imports;
+    // coqui-tts only asks for >=4.57, so cap it here.
+    std::fs::write(&pins, format!("torch=={v}\ntorchaudio=={v}\n{TRANSFORMERS}\n")).map_err(|e| e.to_string())?;
     let pins_s = pins.to_string_lossy().to_string();
     let torch_req = format!("torch=={v}");
     let audio_req = format!("torchaudio=={v}");
-    let mut args = vec!["-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--prefer-binary", "-c", &pins_s, COQUI, &audio_req];
+    let mut args = vec!["-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--prefer-binary", "-c", &pins_s, COQUI, TRANSFORMERS, &audio_req];
     if torch.is_none() {
         args.push(&torch_req);
     }
